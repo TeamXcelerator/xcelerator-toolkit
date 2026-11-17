@@ -7,7 +7,7 @@ use crate::ccm::{
     },
     retained_evidence::{
         finite_math::{abs, decimal, exponent, narrow, scale},
-        point, scalar, RetainedRoots,
+        point, scalar, transform_math, RetainedRoots,
     },
     state_geometry::RetainedState,
 };
@@ -345,6 +345,7 @@ fn measure_row(
     sample: &Sample,
     index: usize,
     requested: u32,
+    maximum_guard: u32,
 ) -> Result<AnalysisRow> {
     let mut row = row(index + 1, sample.label());
     if let Sample::Probe {
@@ -375,7 +376,7 @@ fn measure_row(
     let mut fallback = None;
     let mut accepted = None;
     let mut last_error = None;
-    for guard in [64, 128, 256, 512, 1024, 2048, 4096] {
+    for guard in transform_math::guards(maximum_guard)? {
         let p = requested + guard;
         let attempt = (|| -> Result<Option<(Values, bool, bool)>> {
             let Some(c) = prepare(s, p)? else {
@@ -465,8 +466,9 @@ fn measure_row(
         return Ok(row);
     }
     row.outcome = "cancellation_limited".into();
-    row.notes
-        .push("complex finite arithmetic unresolved within 4096 guard bits".into());
+    row.notes.push(format!(
+        "complex finite arithmetic unresolved within {maximum_guard} guard bits"
+    ));
     if let Some(error) = last_error {
         row.notes.push(error);
     }
@@ -479,6 +481,7 @@ pub(super) fn analyze(
     s: &RetainedState,
     roots: Option<&RetainedRoots>,
     o: &ExtensionOptions,
+    maximum_guard: u32,
 ) -> Result<ExtendedAnalysis> {
     let mut out = report("complex_transform", s, o);
     let requested = o.working_precision_bits;
@@ -488,18 +491,22 @@ pub(super) fn analyze(
     let workers = policy.root_block_rows.max(1) as u64;
     let scratch = workers
         * (32 * s.coefficients.len() as u64 + 1024)
-        * (u64::from(requested + 4096).div_ceil(8) + 64);
-    if scratch
-        > o.maximum_working_bytes
-            .unwrap_or(policy.maximum_working_bytes)
-    {
+        * (u64::from(requested + maximum_guard).div_ceil(8) + 64);
+    if crate::ccm::capture_runtime::reject_projection(
+        "complex maximum-guard scratch",
+        u128::from(scratch),
+        u128::from(
+            o.maximum_working_bytes
+                .unwrap_or(policy.maximum_working_bytes),
+        ),
+    ) {
         return Ok(unresolved(
             out,
             "complex maximum-guard vector scratch exceeds working-byte budget",
         ));
     }
     let mut anchor = None;
-    for guard in [64, 128, 256, 512, 1024, 2048, 4096] {
+    for guard in transform_math::guards(maximum_guard)? {
         if let Some(c) = prepare(s, requested + guard)? {
             if narrow_value(&c.anchor, requested)? && output_supported(&c.anchor, requested) {
                 anchor = Some((c.anchor, requested + guard));
@@ -571,9 +578,10 @@ pub(super) fn analyze(
         &s.manifest.content_digest,
         roots.map(|r| &r.manifest.content_digest),
         o,
+        maximum_guard,
     ))?;
     out.rows = row_blocks(&checkpoints, samples.len(), |index| {
-        measure_row(s, &samples[index], index, requested)
+        measure_row(s, &samples[index], index, requested, maximum_guard)
     })?;
     if out
         .rows

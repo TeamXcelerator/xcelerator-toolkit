@@ -68,7 +68,7 @@ pub(super) fn evaluate(
         crate::ccm::capture_runtime::CaptureResourcePolicy::from_environment()?
             .maximum_working_bytes,
     );
-    if memory > budget {
+    if crate::ccm::capture_runtime::reject_projection("prime assembly", memory, budget) {
         bail!("aggregate prime assembly exceeds the declared workspace budget");
     }
     let events = super::super::try_prime_powers_up_to(c.prime_cutoff())?;

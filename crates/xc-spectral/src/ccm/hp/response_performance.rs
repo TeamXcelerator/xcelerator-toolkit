@@ -324,7 +324,7 @@ impl<'a> PreparedRootResponses<'a> {
         let guard_policy = root_response_math::GuardPolicy::configured(bits)?;
         let resources = match xc_core::RunResources::current() {
             Some(resources) => resources,
-            None => xc_core::RunResources::with_worker_limit(
+            None => crate::ccm::capture_runtime::research_resources(
                 u64::try_from(super::source_working_budget()?)?,
                 rayon::current_num_threads(),
             )?,
@@ -345,7 +345,11 @@ impl<'a> PreparedRootResponses<'a> {
             .min(resources.worker_limit())
             .max(1);
         let scratch = workers as u128 * poles.len() as u128 * point_bytes * 24;
-        if base_storage + scratch > u128::from(resources.maximum_bytes()) {
+        if crate::ccm::capture_runtime::reject_projection(
+            "root responses",
+            base_storage + scratch,
+            u128::from(resources.maximum_bytes()),
+        ) {
             bail!("prepared root responses exceed combined workspace budget");
         }
         let usage = resources.usage();
@@ -369,7 +373,7 @@ impl<'a> PreparedRootResponses<'a> {
         let storage = base_storage + if retain { bytes } else { 0 };
         let reservation = match optional {
             Some(reservation) => reservation,
-            None => resources.try_reserve_working(u64::try_from(base_storage)?)?,
+            None => resources.try_reserve_estimated_working(u64::try_from(base_storage)?)?,
         };
         let extended_bytes =
             u64::try_from(budget.saturating_sub(storage) / roots.len().max(1) as u128)?;

@@ -95,7 +95,13 @@ pub(super) fn analyze(
     let requested = o.working_precision_bits;
     let scratch =
         (12 * s.coefficients.len() as u64 + 256) * (u64::from(requested + 4096).div_ceil(8) + 64);
-    if o.maximum_working_bytes.is_some_and(|limit| scratch > limit) {
+    if o.maximum_working_bytes.is_some_and(|limit| {
+        crate::ccm::capture_runtime::reject_projection(
+            "consistency_math",
+            u128::from(scratch),
+            u128::from(limit),
+        )
+    }) {
         return Ok(unresolved(
             out,
             "consistency maximum-guard scratch exceeds explicit working-byte budget",

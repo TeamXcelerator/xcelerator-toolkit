@@ -2,6 +2,28 @@ use super::*;
 use std::io::{Cursor, Write};
 use std::sync::OnceLock;
 
+#[test]
+fn escalated_certificate_workspace_is_advisory_under_external_limit() {
+    // Exercise the real estimate and nested accounting without allocating a dense matrix.
+    let resources = xc_core::RunResources::with_memory_policy(96 << 30, 8, true).unwrap();
+    let _scope = resources.enter();
+    let _inputs = resources.try_reserve_retained(1_739_695_032).unwrap();
+    let log = xc_core::MessageCapture::default();
+    let work = xc_core::with_message_capture(Some(log.clone()), || {
+        reserve_certificate_workspace(790, 5111 + 1024, 800, 287)
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(work.bytes(), 102_270_771_312);
+    assert_eq!(resources.usage().peak_bytes, 104_010_466_344);
+    assert!(log
+        .take()
+        .iter()
+        .any(|line| line.contains("projected=104010466344")));
+    drop(work);
+    assert_eq!(resources.usage().working_bytes, 0);
+}
+
 fn digest(label: &str) -> ContentDigest {
     ContentDigest::sha256(label.as_bytes())
 }
@@ -41,6 +63,59 @@ fn compact() -> CompactCcmSectorGapCertificate {
         ReconstructionSourceIdentity::current("qualification-dirty-workspace"),
     )
     .unwrap()
+}
+
+#[test]
+fn compact_replay_discards_asymmetry_once_and_requires_the_original_hashes() {
+    use crate::ccm::cutoff_free::{assemble, CutoffFreeMatrix};
+    let proof = compact();
+    let damage = |matrix: &mut CutoffFreeMatrix| {
+        matrix.wr[1] = matrix.wr[0].clone();
+        assert_ne!(matrix.wr[1], matrix.wr[5]);
+    };
+    let mut calls = 0;
+    let recovered = checked_compact_tau(&proof, 5, |config| {
+        let mut matrix = assemble(config)?;
+        calls += 1;
+        if calls == 1 {
+            damage(&mut matrix);
+        }
+        Ok(matrix)
+    })
+    .unwrap();
+    assert_eq!(calls, 2);
+    assert_eq!(
+        ContentDigest::sha256_json(&(5, xc_certify::exact::IntervalRecords(&recovered))).unwrap(),
+        proof.raw_matrix_content_digest
+    );
+
+    calls = 0;
+    let error = checked_compact_tau(&proof, 5, |config| {
+        let mut matrix = assemble(config)?;
+        calls += 1;
+        damage(&mut matrix);
+        Ok(matrix)
+    })
+    .unwrap_err();
+    assert_eq!(calls, 2);
+    assert!(error.to_string().contains("WR at [0, 1]"));
+
+    let mut wrong = proof;
+    wrong.raw_matrix_content_digest = digest("different matrix");
+    for retry in [false, true] {
+        calls = 0;
+        let error = checked_compact_tau(&wrong, 5, |config| {
+            let mut matrix = assemble(config)?;
+            calls += 1;
+            if retry && calls == 1 {
+                damage(&mut matrix);
+            }
+            Ok(matrix)
+        })
+        .unwrap_err();
+        assert_eq!(calls, if retry { 2 } else { 1 });
+        assert!(error.to_string().contains("hash mismatch"));
+    }
 }
 
 #[test]
@@ -136,7 +211,7 @@ fn compact_run_handle_rejects_changed_exponent_context_and_recovers_after_budget
             .max(c.even_ground.inertia_precision_bits)
             .max(c.even_first_excited.inertia_precision_bits)
             .max(c.odd_ground.inertia_precision_bits);
-        let scratch = super::super::certificate_workspace_bytes(
+        let scratch = super::super::compact_replay_workspace_bytes(
             c.n_modes,
             p,
             c.integer_cutoff_c,
@@ -144,15 +219,14 @@ fn compact_run_handle_rejects_changed_exponent_context_and_recovers_after_budget
         )
         .unwrap();
         let constrained =
-            xc_core::RunResources::new(scratch + first._retention.bytes() - 1).unwrap();
+            xc_core::RunResources::new(scratch.max(first._retention.bytes())).unwrap();
         let _constrained = constrained.enter();
-        // Scratch fits, but transferring the returned matrix cannot fit. The
-        // public API must fail rather than return an uncharged live allocation.
-        assert!(reconstruct_verified_compact_sector_gap(&c)
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("budget"));
+        // Peak and resident each fit. The finished workspace must transfer its
+        // charge atomically, so their sum need not fit.
+        let handle = reconstruct_verified_compact_sector_gap(&c).unwrap();
+        assert_eq!(constrained.usage().retained_bytes, first._retention.bytes());
+        assert_eq!(constrained.usage().working_bytes, 0);
+        drop(handle);
         assert_eq!(constrained.usage().retained_bytes, 0);
         assert_eq!(constrained.usage().working_bytes, 0);
     }
@@ -372,17 +446,27 @@ fn compact_fresh_assembly_rejects_hash_backend_configuration_and_valid_count_cha
 #[test]
 fn compact_provenance_is_explicitly_not_executable_attestation() {
     let mut c = compact();
+    let original = c.proof_digest().unwrap();
+    let original_bytes = ContentDigest::sha256_finite_json(&c).unwrap();
     c.source_identity = ReconstructionSourceIdentity {
         toolkit_revision: "alternate producer provenance".into(),
         source_tree_digest: digest("unattested executable"),
         build_identity: "unattested label".into(),
     };
+    c.producer_toolkit_version = "another producer version".into();
+    assert_eq!(original, c.proof_digest().unwrap());
+    assert_ne!(
+        original_bytes,
+        ContentDigest::sha256_finite_json(&c).unwrap()
+    );
     let report = verify_compact_ccm_sector_gap_certificate(&c);
     assert!(report.valid, "{:?}", report.errors);
     assert!(report
         .warnings
         .iter()
         .any(|s| s.contains("not the producer executable")));
+    c.even_ground.lower = rational_record(&(parse(&c.even_ground.lower).unwrap() - 1));
+    assert_ne!(original, c.proof_digest().unwrap());
 }
 #[test]
 fn compact_structure_consistent_wrong_bracket_fails_fresh_selected_proof() {
@@ -403,15 +487,11 @@ fn compact_structure_consistent_wrong_bracket_fails_fresh_selected_proof() {
     c.validate_structure().unwrap();
     assert!(!verify_compact_ccm_sector_gap_certificate(&c).valid);
 }
-#[test]
-fn compact_consumers_match_full_arithmetic_and_bind_actual_certificate_identity() {
-    use crate::ccm::{
-        sector_gap_certificate::{root_budget, SectorGapCertificateRef},
-        state_geometry::RetainedState,
-        transform_enclosure,
-    };
-    let full = fixture();
-    let compact = compact();
+fn consumer_state(
+    full: &PortableCcmSectorGapCertificate,
+    precision: u32,
+) -> crate::ccm::state_geometry::RetainedState {
+    use crate::ccm::state_geometry::RetainedState;
     let dimension = 2 * full.n_modes + 1;
     let midpoint = parse_records(&full.cutoff_free_tau)
         .unwrap()
@@ -434,22 +514,107 @@ fn compact_consumers_match_full_arithmetic_and_bind_actual_certificate_identity(
         "content_digest":digest("consumer state"),"size_bytes":0,"objects":[],"created_unix_seconds":1,
         "producer_toolkit_version":version,"minimum_reader_version":version,"maximum_reader_version":null,"quality":"validated","visibility":"local","immutable":true,"dependencies":[],"tags":{},"provenance_digest":null
     })).unwrap();
-    let state = RetainedState {
+    RetainedState {
         manifest,
         cutoff: "5".into(),
         modes: 2,
-        precision: 256,
+        precision,
         coefficients: eigen
             .eigenvectors
             .column(index)
             .iter()
-            .map(|v| Float::with_val(256, *v))
+            .map(|v| Float::with_val(precision, *v))
             .collect(),
-        eigenvalue: Float::with_val(256, eigen.eigenvalues[index]).to_string(),
+        eigenvalue: Float::with_val(precision, eigen.eigenvalues[index]).to_string(),
         selection_policy: Some(
             "numerical trial vector; analytic residual independently bounded".into(),
         ),
+    }
+}
+
+#[cfg(feature = "arb")]
+#[test]
+fn finite_root_budget_attempts_proof_above_projection_and_enforces_reservations() {
+    use crate::ccm::{
+        convergence_capture::finite_capture::{compute_unit_ref, ExecutionContext},
+        retained_evidence::{DatasetSpec, EvaluationPoint, RetainedRoots},
+        sector_gap_certificate::SectorGapCertificateRef,
     };
+    let state = consumer_state(&fixture(), 65_536);
+    let proof = compact();
+    let roots = RetainedRoots {
+        manifest: state.manifest.clone(),
+        secular_manifest: state.manifest.clone(),
+        dataset: DatasetSpec {
+            schema_version: 1,
+            role: "roots".into(),
+            attribution: "test".into(),
+            coordinate: "t".into(),
+            precision_bits: state.precision,
+            points: vec![EvaluationPoint {
+                ordinal: 1,
+                value: Some("1.5".into()),
+                source_status: "converged".into(),
+            }],
+        },
+        completeness: "complete".into(),
+        acquisition: serde_json::Value::Null,
+        cutoff: state.cutoff.clone(),
+        modes: state.modes,
+    };
+    let capture = |budget| {
+        let mut execution = ExecutionContext::default();
+        execution.policy.maximum_working_bytes = budget;
+        compute_unit_ref(
+            "finite_root_budget",
+            &state,
+            None,
+            Some(&roots),
+            None,
+            Some((SectorGapCertificateRef::Compact(&proof), &state.manifest)),
+            &execution,
+        )
+    };
+    let reference = capture(128 << 20).result.unwrap();
+    // The cold-proof projection is 47.18 MiB. A real cold replay fits in 46 MiB.
+    let messages = xc_core::MessageCapture::default();
+    let run = xc_core::RunResources::new(46 << 20).unwrap();
+    let constrained = xc_core::with_message_capture(Some(messages.clone()), || {
+        let _scope = run.enter();
+        capture(run.maximum_bytes()).result.unwrap()
+    });
+    assert!(messages.take().iter().any(|line| line.starts_with(
+        "warning: finite_root_budget projected workspace including certificate reassembly"
+    )));
+    assert_eq!(constrained.rows.len(), 1);
+    assert_eq!(constrained, reference);
+    let external = xc_core::RunResources::with_memory_policy(40 << 20, usize::MAX, true).unwrap();
+    let supervised = xc_core::with_message_capture(Some(messages.clone()), || {
+        let _scope = external.enter();
+        capture(external.maximum_bytes()).result.unwrap()
+    });
+    assert_eq!(supervised, reference);
+    assert!(messages
+        .take()
+        .iter()
+        .any(|line| line.contains("estimated run memory exceeds budget")));
+    assert_eq!(external.usage().working_bytes, 0);
+    let error = capture(40 << 20).result.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("run memory budget exceeded"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn compact_consumers_match_full_arithmetic_and_bind_actual_certificate_identity() {
+    use crate::ccm::{
+        sector_gap_certificate::{root_budget, SectorGapCertificateRef},
+        transform_enclosure,
+    };
+    let full = fixture();
+    let compact = compact();
+    let state = consumer_state(&full, 256);
     let resources = xc_core::RunResources::new(8 << 30).unwrap();
     let _resources = resources.enter();
     let memo = retained::Memo::new(resources);
@@ -513,7 +678,7 @@ fn compact_consumers_match_full_arithmetic_and_bind_actual_certificate_identity(
     assert_eq!(full_report.rows, compact_report.rows);
     assert_eq!(
         compact_report.matrix_certificate_digest,
-        ContentDigest::sha256_finite_json(&compact).unwrap()
+        compact.proof_digest().unwrap()
     );
     assert_ne!(
         full_report.matrix_certificate_digest,
@@ -523,7 +688,7 @@ fn compact_consumers_match_full_arithmetic_and_bind_actual_certificate_identity(
     assert_eq!(full_report.semantics, "ccm-analytic-local-root-budget-v1");
     assert_eq!(
         compact_report.semantics,
-        "ccm-analytic-local-root-budget-compact-v1"
+        "ccm-analytic-local-root-budget-compact-v2"
     );
     // State-error, transform and root-budget consumers share one reconstructed
     // matrix without changing any directed endpoints or primary numerical rows.
@@ -544,6 +709,39 @@ fn compact_consumers_match_full_arithmetic_and_bind_actual_certificate_identity(
         before + 2
     );
     assert!(root_budget::verify(&state, &full, &request, &compact_report, &token).is_err());
+    let mut old = compact_report.clone();
+    old.semantics = "ccm-analytic-local-root-budget-compact-v1".into();
+    old.matrix_certificate_digest = SectorGapCertificateRef::Compact(&compact)
+        .content_digest()
+        .unwrap();
+    old.request_digest = ContentDigest::sha256(
+        &serde_json::to_vec(&(
+            &old.semantics,
+            &old.source_digest,
+            &old.matrix_certificate_digest,
+            &request,
+        ))
+        .unwrap(),
+    );
+    let mut rebuilt = compact.clone();
+    rebuilt.source_identity = ReconstructionSourceIdentity::current("rebuilt");
+    for (certificate, report, accepted) in [
+        (&compact, &old, true),
+        (&rebuilt, &old, false),
+        (&rebuilt, &compact_report, true),
+    ] {
+        assert_eq!(
+            root_budget::verify_with_certificate_ref(
+                &state,
+                SectorGapCertificateRef::Compact(certificate),
+                &request,
+                report,
+                &token,
+            )
+            .is_ok(),
+            accepted
+        );
+    }
     let mut wrong = compact.clone();
     wrong.raw_matrix_content_digest = digest("tampered source matrix");
     assert!(transform_enclosure::verified_state_error_ref(
@@ -586,4 +784,115 @@ fn compact_consumers_match_full_arithmetic_and_bind_actual_certificate_identity(
     .to_string();
     assert!(!error.contains("root budget dimension, precision or row limit"));
     assert!(error.contains("compact"), "{error}");
+}
+
+#[cfg(feature = "arb")]
+#[test]
+fn certified_contours_are_independent_of_uncertified_checkpoint_history() {
+    // An isolated process owns the checkpoint environment for both directories.
+    const CHILD: &str = "XC_TEST_CERTIFIED_CONTOUR_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("certified_contours_are_independent_of_uncertified_checkpoint_history")
+            .arg("--test-threads=1")
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    use crate::ccm::{state_geometry::RetainedState, transform_enclosure};
+    let full = fixture();
+    let dimension = 2 * full.n_modes + 1;
+    let midpoint = parse_records(&full.cutoff_free_tau)
+        .unwrap()
+        .into_iter()
+        .map(|x| ((x.lower().clone() + x.upper()) / 2_i32).to_f64())
+        .collect::<Vec<_>>();
+    let eigen = nalgebra::SymmetricEigen::new(nalgebra::DMatrix::from_row_slice(
+        dimension, dimension, &midpoint,
+    ));
+    let index = eigen
+        .eigenvalues
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| a.total_cmp(b))
+        .unwrap()
+        .0;
+    let nonce = format!(
+        "{}-{:?}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+    );
+    let version = serde_json::json!({"major":0,"minor":17,"patch":2,"prerelease":null});
+    let manifest = serde_json::from_value(serde_json::json!({
+        "schema_version":1,"key":{"kind":"ccm_weil_eigenpair","logical_key":"contour checkpoint identity","parameters_digest":digest("contour key")},
+        "content_digest":digest(&format!("contour state {nonce}")),"size_bytes":0,"objects":[],"created_unix_seconds":1,
+        "producer_toolkit_version":version,"minimum_reader_version":version,"maximum_reader_version":null,"quality":"validated","visibility":"local","immutable":true,"dependencies":[],"tags":{},"provenance_digest":null
+    })).unwrap();
+    let state = RetainedState {
+        manifest,
+        cutoff: "5".into(),
+        modes: 2,
+        precision: 256,
+        coefficients: eigen
+            .eigenvectors
+            .column(index)
+            .iter()
+            .map(|v| Float::with_val(256, *v))
+            .collect(),
+        eigenvalue: Float::with_val(256, eigen.eigenvalues[index]).to_string(),
+        selection_policy: Some(
+            "numerical trial vector; analytic residual independently bounded".into(),
+        ),
+    };
+    let resources = xc_core::RunResources::new(8 << 30).unwrap();
+    let _resources = resources.enter();
+    let memo = retained::Memo::new(resources);
+    let _memo = memo.enter();
+    let options = crate::ccm::extended_research::ExtensionOptions::for_source(&state);
+
+    let shared = xc_core::test_support::TestDir::new("contour-shared");
+    let empty = xc_core::test_support::TestDir::new("contour-empty");
+    std::env::set_var("XC_RESEARCH_CHECKPOINT_DIR", shared.to_path_buf());
+    let baseline = transform_enclosure::analyze(&state, None, &options, None, None, 256).unwrap();
+    let warm =
+        transform_enclosure::analyze(&state, None, &options, None, Some(&full), 256).unwrap();
+    std::env::set_var("XC_RESEARCH_CHECKPOINT_DIR", empty.to_path_buf());
+    let cold =
+        transform_enclosure::analyze(&state, None, &options, None, Some(&full), 256).unwrap();
+    assert!(!cold.rows.is_empty());
+    assert_ne!(
+        serde_json::to_value(&baseline.rows).unwrap(),
+        serde_json::to_value(&cold.rows).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_value(&warm).unwrap(),
+        serde_json::to_value(&cold).unwrap()
+    );
+}
+
+#[test]
+fn publication_replays_both_producers_and_rejects_a_changed_proof_or_request() {
+    let mut proof = compact();
+    let key = publication_key(&proof);
+    let replay = |p: &CompactCcmSectorGapCertificate| {
+        publication_proof(&key, &serde_json::to_vec(p).unwrap())
+    };
+    let registered: Vec<_> = inventory::iter::<xc_cache::CompactPublicationVerifier>
+        .into_iter()
+        .collect();
+    assert_eq!(registered.len(), 1);
+    assert_eq!(
+        (registered[0].0)(&key, &serde_json::to_vec(&proof).unwrap()).unwrap(),
+        proof.proof_digest().unwrap()
+    );
+    let expected = replay(&proof).unwrap();
+    proof.source_identity = ReconstructionSourceIdentity::current("second-producer");
+    assert_eq!(replay(&proof).unwrap(), expected);
+    let mut wrong_key = key.clone();
+    wrong_key.target = None;
+    assert!(publication_proof(&wrong_key, &serde_json::to_vec(&proof).unwrap()).is_err());
+    proof.raw_matrix_content_digest = digest("changed-reconstruction");
+    assert!(replay(&proof).is_err());
 }

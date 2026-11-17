@@ -24,7 +24,7 @@ def main():
  def enc(x):return json.dumps(x,separators=(',',':')).encode()
  def sha(x):return hashlib.sha256(x).hexdigest()
  payload=enc(dict(schema_version=3,lambda_squared='9',n_modes=1,precision_bits=192,force_even=True,eigenvalue='3',eigenvector=['0','1','0']))
- digest=sha(payload);version=dict(major=0,minor=15,patch=1,prerelease=None)
+ digest=sha(payload);version=dict(major=0,minor=16,patch=0,prerelease=None)
  manifest=dict(schema_version=1,key=dict(kind='ccm_weil_eigenpair',logical_key='synthetic-band-benchmark',parameters_digest=sha(b'synthetic-band-benchmark')),content_digest=digest,size_bytes=len(payload),objects=[dict(content_digest=digest,size_bytes=len(payload))],created_unix_seconds=1,producer_toolkit_version=version,minimum_reader_version=version,maximum_reader_version=None,quality='validated',visibility='local',immutable=True,dependencies=[],tags={},provenance_digest=None)
  (root/'state.json').write_bytes(payload);(root/'state.manifest.json').write_bytes(enc(manifest))
  atoms=b''.join(enc(dict(coordinate=str(j+1),signed_weight='1',family='zero'))+b'\n' for j in range(a.atoms));(root/'atoms.jsonl').write_bytes(atoms)

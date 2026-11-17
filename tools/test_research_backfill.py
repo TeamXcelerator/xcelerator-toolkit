@@ -27,7 +27,8 @@ def main():
      root=Path(temp);approved=[]
      def write(name,kind,value,parents=()):
       data=enc(value);d=digest(data);approved.append(d)
-      ver=dict(major=0,minor=15,patch=0,prerelease=None)
+      # Exercise the oldest supported producer for these synthetic source kinds.
+      ver=dict(major=0,minor=16,patch=0,prerelease=None)
       m=dict(schema_version=1,key=dict(kind=kind,logical_key="synthetic-"+name,parameters_digest=digest(name.encode())),content_digest=d,size_bytes=len(data),objects=[dict(content_digest=d,size_bytes=len(data))],created_unix_seconds=1,producer_toolkit_version=ver,minimum_reader_version=ver,maximum_reader_version=None,quality="validated",visibility="local",immutable=True,dependencies=[dict(key=q["key"],content_digest=q["content_digest"],required_quality="validated") for q in parents],tags={},provenance_digest=None)
       (root/(name+".manifest.json")).write_bytes(enc(m));(root/(name+".payload.json")).write_bytes(data)
       return dict(manifest=name+".manifest.json",payload=name+".payload.json"),m

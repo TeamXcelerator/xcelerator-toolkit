@@ -40,15 +40,19 @@ fn inertia_route(
             }
         }
     }
-    let matrix = matrix
-        .iter()
-        .map(|v| {
-            I::new(
-                Float::with_val_round(p, v.lower(), Round::Down).0,
-                Float::with_val_round(p, v.upper(), Round::Up).0,
-            )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    // Avoid a second dense allocation when a fallible iterator outgrows
+    // its power-of-two capacity. The exact shape has already been checked.
+    let mut directed = Vec::new();
+    directed.try_reserve_exact(matrix.len()).map_err(|error| {
+        IntervalError::Invalid(format!("cannot reserve directed inertia matrix: {error}"))
+    })?;
+    for v in matrix {
+        directed.push(I::new(
+            Float::with_val_round(p, v.lower(), Round::Down).0,
+            Float::with_val_round(p, v.upper(), Round::Up).0,
+        )?);
+    }
+    let matrix = directed;
     let records = |values: Vec<I>| {
         values
             .into_iter()

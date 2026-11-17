@@ -71,7 +71,11 @@ pub(super) fn evaluate(a: &[Float], v: &[Float], lambda: &Float, p: u32) -> Resu
     let scratch_bytes = workspace_bytes(n, p)?;
     let maximum_bytes = super::super::capture_runtime::CaptureResourcePolicy::from_environment()?
         .maximum_working_bytes;
-    if scratch_bytes > u128::from(maximum_bytes) {
+    if crate::ccm::capture_runtime::reject_projection(
+        "source residual",
+        scratch_bytes,
+        u128::from(maximum_bytes),
+    ) {
         bail!("source residual exceeds numerical workspace budget: estimated_bytes={scratch_bytes}, maximum_working_bytes={maximum_bytes}");
     }
     let _scratch_reservation = super::super::capture_runtime::reserve_working(scratch_bytes)?;

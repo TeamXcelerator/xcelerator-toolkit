@@ -336,9 +336,10 @@ pub fn prepare_arithmetic_inputs(
     match xc_core::RunResources::current() {
         Some(resources) => prepare_arithmetic_inputs_with_resources(state, matrix, &resources),
         None => {
-            let resources = xc_core::RunResources::new(
+            let resources = crate::ccm::capture_runtime::research_resources(
                 super::capture_runtime::CaptureResourcePolicy::from_environment()?
                     .maximum_working_bytes,
+                usize::MAX,
             )?;
             // Standalone borrowed parents have no shared run owner. Include
             // the already-resident matrix instead of treating it as free.
@@ -431,11 +432,13 @@ fn prepare_arithmetic_inputs_selected(
         .checked_sub(output)
         .and_then(|bytes| bytes.checked_sub(blocks))
         .context("arithmetic preparation stage size overflow")?;
-    let _output = resources.try_reserve_working(output).with_context(|| {
-        format!("arithmetic preparation workspace requires {output} additional output bytes")
-    })?;
+    let _output = resources
+        .try_reserve_estimated_working(output)
+        .with_context(|| {
+            format!("arithmetic preparation workspace requires {output} additional output bytes")
+        })?;
     let arithmetic_workspace = resources
-        .try_reserve_working(arithmetic_working)
+        .try_reserve_estimated_working(arithmetic_working)
         .with_context(|| {
             format!(
                 "arithmetic preparation workspace requires {arithmetic_working} additional bytes"
@@ -449,11 +452,22 @@ fn prepare_arithmetic_inputs_selected(
         state.modes,
         p,
     ))?);
-    let store = super::capture_runtime::Checkpoints::new(&(
+    let request = (
         "directed-point-stages-exact-tail-v3",
         &definition,
         &state.manifest.content_digest,
-    ))?;
+    );
+    let store = super::capture_runtime::Checkpoints::new(&request)?;
+    if let Some(source) = store.pinned(&request, super::capture_runtime::PinnedStage::Arithmetic)? {
+        let input: ExternalResearchInputs =
+            source.read(0, preparation_output_bytes(shape, p)? / 4)?;
+        input.matches(state)?;
+        xc_core::progress_message!(
+            "arithmetic preparation: reused pinned source {}",
+            source.digest.0
+        );
+        return Ok(input);
+    }
     if let Some(input) = store
         .limited_bytes(preparation_output_bytes(shape, p)? / 4)
         .load::<ExternalResearchInputs>("arithmetic-inputs")?
@@ -548,14 +562,14 @@ fn prepare_arithmetic_inputs_selected(
     input.atom_coverage = Some(scope.clone());
 
     let v = {
-        let _rational = resources.try_reserve_working(rational_bytes)
+        let _rational = resources.try_reserve_estimated_working(rational_bytes)
             .with_context(|| format!("arithmetic preparation exact coefficients require {rational_bytes} additional bytes"))?;
         arithmetic::basis(&z, &l, n, d, p)?
     };
     let (gram, actual) = arithmetic::forms(&matrix.entries, &v, dim, d, p)?;
     drop(v);
     let head = {
-        let _rational = resources.try_reserve_working(rational_bytes)
+        let _rational = resources.try_reserve_estimated_working(rational_bytes)
             .with_context(|| format!("arithmetic preparation exact coefficients require {rational_bytes} additional bytes"))?;
         arithmetic::head(&ordinates, &z, &l, n, d, p)?
     };
@@ -564,7 +578,7 @@ fn prepare_arithmetic_inputs_selected(
             let promoted_bytes = preparation_output_bytes(shape, target)?
                 .saturating_sub(preparation_output_bytes(shape, p)?);
             resources
-                .try_reserve_working(promoted_bytes)
+                .try_reserve_estimated_working(promoted_bytes)
                 .context("arithmetic preparation exact output exceeds remaining working budget")
         })?;
     let form=TailForm {definition_digest:definition.clone(),dimension:d,finite_zero_form:head.iter().map(dec).collect(),tail_correction:vec!["0".into();d*d],lattice_gram:gram.iter().map(dec).collect(),tail_operator_error:None,coverage:scope.clone(),hypotheses:vec!["Point arithmetic of the exact retained parent; assembly/source error is not bounded here. Model energy is computed without retained eigenvalue or eigenvector inputs.".into()],polynomial_coordinate:Some(input.atom_coordinate.clone().unwrap())};
@@ -579,7 +593,7 @@ fn prepare_arithmetic_inputs_selected(
     // Reuse the original conservative stage estimate rather than assuming
     // that dropping reservations alone freed still-owned native storage.
     let _blocks = resources
-        .try_reserve_working(working - output)
+        .try_reserve_estimated_working(working - output)
         .context("arithmetic preparation block bounds exceed remaining workspace")?;
     input.energy_allowance = Some(block_allowance(state, matrix, p)?);
     super::research_completion::promote_input_precision(&mut input, output_precision)?;
@@ -1094,11 +1108,13 @@ mod tests {
             assert!(blocks > 0 && working > blocks + output);
             let early = working - blocks;
             let resources = xc_core::RunResources::new(working).unwrap();
-            let output_owner = resources.try_reserve_working(output).unwrap();
+            let output_owner = resources.try_reserve_estimated_working(output).unwrap();
             let early_owner = resources.try_reserve_working(early - output).unwrap();
             assert_eq!(resources.usage().working_bytes, early);
             drop(early_owner);
-            let late_owner = resources.try_reserve_working(working - output).unwrap();
+            let late_owner = resources
+                .try_reserve_estimated_working(working - output)
+                .unwrap();
             assert_eq!(resources.usage().working_bytes, working);
             drop((late_owner, output_owner));
             assert_eq!(resources.usage().working_bytes, 0);

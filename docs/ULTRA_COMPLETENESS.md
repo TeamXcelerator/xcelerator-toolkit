@@ -176,11 +176,19 @@ infinite-limit error, identify zeros as zeta zeros, or assume RH.
 
 ## Resources, progress and recovery
 
+For `finite_root_budget`, the projection that includes a full certificate
+reassembly produces a warning when it exceeds the working budget. The root
+calculation reserves its vector workspace separately. A cold certificate
+replay reserves its own workspace, and a verified compact matrix already
+held by the run can be reused. A refused reservation still blocks the
+diagnostic.
+
 The live extended producers accept these explicit environment policies:
 
 | Variable | Default | Meaning |
 |---|---:|---|
-| `XC_RESEARCH_WORKING_BYTES` | 8589934592 | Estimated working memory cap for primary source admission and every numerical stage's workspace check. Not part of artifact identity: a diagnostic limited by it is returned but not retained, so a later run with a larger cap computes it; complete results are reused whatever cap produced them. |
+| `XC_RESEARCH_WORKING_BYTES` | 8589934592 | Budget in bytes for estimated working memory, shared across active and retained work. A resource refusal cannot supply a successful result. |
+| `XC_RESEARCH_MEMORY_POLICY` | `strict` | Use `advisory` only under an external memory limit. Required numerical workspace estimates may then exceed the budget with a warning. See [memory policy](#memory-policy). |
 | `XC_RESEARCH_OUTPUT_BYTES` | 8589934592 | Estimated output cap |
 | `XC_RESEARCH_CHECKPOINT_BYTES` | 8589934592 | Per-checkpoint serialized byte cap |
 | `XC_RESEARCH_ROOT_BLOCK_ROWS` | 128 | Root rows per checkpoint, 1 through 4096 |
@@ -208,6 +216,32 @@ An increased budget or a newly available reference can complete missing children
 from retained primary artifacts. Existing objects and receipts are preserved.
 New application builds must adopt the shared plan; changing the Toolkit alone
 does not modify scripts that independently hard-code their diagnostic list.
+
+## Memory policy
+
+The default `strict` policy can refuse numerical work before allocation.
+On a supervised run, first enforce a memory ceiling for the entire process
+tree with the operating system. Set `XC_RESEARCH_MEMORY_POLICY=advisory`
+in the worker environment to let required computations proceed when their
+estimated workspace crosses `XC_RESEARCH_WORKING_BYTES`. The Toolkit does
+not install or verify the external ceiling. Without one, the process could
+exhaust host memory. An allocation failure or termination at the ceiling
+can still interrupt a run.
+
+Warnings include the requested estimate and budget. The run continues to
+account for the full projection, including guard precision and live parents.
+Peak reservations can therefore exceed the budget. Use operating-system
+counters for measured memory. A run can still reduce concurrency or decline
+optional caching. Checked size arithmetic, input and output limits, exact
+arithmetic bounds, device workspace limits and proof requirements still apply.
+An inconclusive proof remains inconclusive. Neither policy changes numerical
+keys or makes an incomplete capture publishable.
+
+An explicitly supplied `RunResources` takes precedence. Its `new` and
+`with_worker_limit` constructors remain strict. Under an external ceiling,
+an embedding application can use
+`RunResources::with_memory_policy(bytes, workers, true)` to request warnings
+for estimates on that ledger.
 
 ## Additional model and resolution fields
 

@@ -146,8 +146,8 @@ fn calculate(
         .map_or(0, i64::from);
     let mut residual_exponent = None;
     for i in 0..n {
-        for j in 0..n {
-            if !s.coefficients[j].is_zero() {
+        for (j, coefficient) in s.coefficients.iter().enumerate() {
+            if !coefficient.is_zero() {
                 update_exponent(&shifted(i, j)?, &mut residual_exponent)?
             }
         }
@@ -275,7 +275,13 @@ pub(super) fn analyze(
     }
     let scratch =
         (48 * s.coefficients.len() as u64 + 512) * (u64::from(requested + 4096).div_ceil(8) + 64);
-    if o.maximum_working_bytes.is_some_and(|limit| scratch > limit) {
+    if o.maximum_working_bytes.is_some_and(|limit| {
+        crate::ccm::capture_runtime::reject_projection(
+            "transfer_math",
+            u128::from(scratch),
+            u128::from(limit),
+        )
+    }) {
         return Ok(unresolved(
             out,
             "finite-section maximum-guard scratch exceeds explicit working-byte budget",

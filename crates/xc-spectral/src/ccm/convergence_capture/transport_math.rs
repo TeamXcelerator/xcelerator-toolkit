@@ -152,9 +152,13 @@ pub(super) fn analyze(
         return Ok(missing(out, "retained Tau and roots required"));
     };
     let p = o.working_precision_bits;
-    if o.maximum_working_bytes
-        .is_some_and(|limit| 256 * (u64::from(p + 4096).div_ceil(8) + 64) > limit)
-    {
+    if o.maximum_working_bytes.is_some_and(|limit| {
+        crate::ccm::capture_runtime::reject_projection(
+            "maximum-guard scratch",
+            u128::from(256 * (u64::from(p + 4096).div_ceil(8) + 64)),
+            u128::from(limit),
+        )
+    }) {
         return Ok(unresolved(
             out,
             "transport maximum-guard scratch estimate exceeds working-byte budget",

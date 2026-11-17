@@ -1,8 +1,8 @@
 //! Source-bound algebraic index check in the requested subspace.
-//! Two directed inertia counts isolate index zero of the exact stored matrix
-//! for Natural/AdaptiveEven, or its even compression for EvenSector. The latter
-//! does not assert an ordering against the odd block or the unrounded CCM form.
-use super::{state_residual_bounds, stored_resolution, CcmParityPolicy};
+//! Directed inertia isolates index zero of the exact stored matrix for
+//! Natural/AdaptiveEven, or its even compression for EvenSector. The required
+//! proof can also combine residual inclusion with a single separating count.
+use super::{state_residual_bounds, stored_resolution, CcmGroundIndexPolicy, CcmParityPolicy};
 use crate::ccm::capture_runtime::CaptureResourcePolicy;
 use crate::ccm::retained_evidence::finite_math::scale_float;
 use anyhow::{bail, Result};
@@ -76,7 +76,7 @@ fn working_budget() -> Result<u128> {
 }
 
 fn check_workspace(bytes: u128, maximum_bytes: u128, stage: &str) -> Result<()> {
-    if bytes > maximum_bytes {
+    if crate::ccm::capture_runtime::reject_projection(stage, bytes, maximum_bytes) {
         bail!("ground-index {stage} exceeds workspace budget: estimated_bytes={bytes}, maximum_working_bytes={maximum_bytes}; configure XC_RESEARCH_WORKING_BYTES within available memory");
     }
     Ok(())
@@ -435,15 +435,22 @@ pub(super) fn validate_with_residual(
     parity: CcmParityPolicy,
     residual: Option<&state_residual_bounds::ResidualBounds>,
 ) -> Result<()> {
-    match outcome_with_residual(a, v, lambda, p, parity, residual)? {
+    match proof_outcome(
+        a,
+        v,
+        lambda,
+        p,
+        parity,
+        residual,
+        CcmGroundIndexPolicy::Require,
+    )? {
         Outcome::Proven => Ok(()),
         Outcome::NotEstablished(reason) => bail!("{reason}"),
     }
 }
 
-/// The index proof of [`validate_with_residual`] as an outcome: a failed or
-/// inconclusive proof is [`Outcome::NotEstablished`] with the reason that
-/// `validate_with_residual` reports; invalid inputs and budgets stay errors.
+/// Replay the endpoint proof used by recorded-outcome artifacts. Its signed
+/// counts and inconclusive reasons are part of the reproducible record.
 pub(super) fn outcome_with_residual(
     a: &[Float],
     v: &[Float],
@@ -452,6 +459,26 @@ pub(super) fn outcome_with_residual(
     parity: CcmParityPolicy,
     residual: Option<&state_residual_bounds::ResidualBounds>,
 ) -> Result<Outcome> {
+    proof_outcome(
+        a,
+        v,
+        lambda,
+        p,
+        parity,
+        residual,
+        CcmGroundIndexPolicy::RecordOutcome,
+    )
+}
+
+fn proof_outcome(
+    a: &[Float],
+    v: &[Float],
+    lambda: &Float,
+    p: u32,
+    parity: CcmParityPolicy,
+    residual: Option<&state_residual_bounds::ResidualBounds>,
+    policy: CcmGroundIndexPolicy,
+) -> Result<Outcome> {
     // This remains a mathematical gate, not a claim that sparse probes prove
     // the ground index. Repeated consumers of exactly the same source reuse
     // the successful proof in this process rather than recounting its inertia.
@@ -459,7 +486,7 @@ pub(super) fn outcome_with_residual(
     if v.len().checked_mul(v.len()) != Some(a.len()) {
         bail!("invalid ground-index source dimensions");
     }
-    let namespace = format!("{ARITHMETIC}:{parity:?}");
+    let namespace = format!("{ARITHMETIC}:{parity:?}:{policy:?}");
     let digest = super::sector_transform_validation::source_digest(
         namespace.as_bytes(),
         &[a, v, std::slice::from_ref(lambda)],
@@ -477,7 +504,7 @@ pub(super) fn outcome_with_residual(
     }) {
         return Ok(Outcome::NotEstablished(reason));
     }
-    let outcome = validate_unretained(a, v, lambda, p, parity, residual)?;
+    let outcome = validate_unretained(a, v, lambda, p, parity, residual, policy)?;
     match &outcome {
         Outcome::Proven => CHECKED_SOURCES.with(|cache| {
             let mut cache = cache.borrow_mut();
@@ -504,6 +531,7 @@ fn validate_unretained(
     p: u32,
     parity: CcmParityPolicy,
     residual: Option<&state_residual_bounds::ResidualBounds>,
+    policy: CcmGroundIndexPolicy,
 ) -> Result<Outcome> {
     #[cfg(test)]
     FULL_GROUND_CHECKS.with(|count| count.set(count.get() + 1));
@@ -556,8 +584,40 @@ fn validate_unretained(
     };
     let dimension = if even { n / 2 + 1 } else { n };
     let mut inconclusive = Vec::new();
-    for guard in [64, 256, 1024] {
+    for (guard, wider_probe) in [(64, false), (64, true), (256, false), (1024, false)] {
         let work = p.saturating_add(guard);
+        if wider_probe {
+            // Recorded outcomes are replayed byte-for-byte, including inconclusive reasons.
+            if policy == CcmGroundIndexPolicy::RecordOutcome {
+                continue;
+            }
+            let neighbor = scale_float(&bounds.neighbor_probe, -exponent, work)?;
+            let Some(shift) = wider_threshold(&neighbor) else {
+                continue;
+            };
+            // The source-bound two-norm residual encloses an eigenvalue below neighbor.
+            // In the even subspace, both the matrix and candidate have exact reflection
+            // symmetry. One eigenvalue below a larger shift therefore proves the same
+            // simple ground index and at least the separation used by the stored record.
+            let matrix = shifted_matrix_from_source(
+                a,
+                n,
+                &shift,
+                even,
+                work,
+                maximum_bytes,
+                Some((-exponent, p)),
+            )?;
+            let result =
+                direct_inertia_owned_bounded(matrix, dimension, work, fixed_bytes, maximum_bytes)?;
+            if matches!(result.value, IntervalInertiaResult::Conclusive { negative: 1, positive, .. } if positive == dimension - 1)
+            {
+                xc_core::progress_message!("[HP] CCM ground index proven by residual inclusion and directed inertia: work_precision_bits={work}, negative=1, positive={}", dimension - 1);
+                return Ok(Outcome::Proven);
+            }
+            // A wider threshold can include a neighbor even when the narrow proof succeeds.
+            continue;
+        }
         let lower = scale_float(&bounds.lower, -exponent, work)?;
         let upper = scale_float(&bounds.upper, -exponent, work)?;
         let neighbor_probe = scale_float(&bounds.neighbor_probe, -exponent, work)?;
@@ -645,9 +705,52 @@ fn validate_unretained(
     Ok(Outcome::NotEstablished(format!("CCM ground-index inertia is inconclusive within the guard precision budget: eigenvalue={}, residual_upper={}; {}", xc_numerics::fmt::decimal_string_round(lambda, Some(16), Round::Nearest), bounds.residual_upper(), inconclusive.join("; "))))
 }
 
+fn wider_threshold(neighbor: &Float) -> Option<Float> {
+    let exponent = neighbor.get_exp()?;
+    let shift = if neighbor.is_sign_positive() {
+        Float::with_val(neighbor.prec(), 2) << exponent
+    } else {
+        Float::with_val(neighbor.prec(), neighbor) >> 1
+    };
+    (shift.is_finite() && &shift > neighbor).then_some(shift)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn required_residual_inclusion_proves_simple_ground_and_keeps_recorded_outcomes_isolated() {
+        let p = 64;
+        let f = |x| Float::with_val(p, x);
+        // The exact zero mode of the leading block is simple. A distant, tiny
+        // off-diagonal entry drives the endpoint radius below every guard precision.
+        let mut a = vec![f(0); 25];
+        for k in [0, 1, 5, 6] {
+            a[k] = f(1);
+        }
+        for (k, x) in [(12, 3), (18, 4), (24, 5)] {
+            a[k] = f(x);
+        }
+        let tiny = f(1) >> 2000;
+        a[13] = tiny;
+        a[17] = a[13].clone();
+        let ground = [1, -1, 0, 0, 0].map(f);
+        let recorded = || {
+            outcome_with_residual(&a, &ground, &f(0), p, CcmParityPolicy::Natural, None).unwrap()
+        };
+        assert!(
+            matches!(recorded(), Outcome::NotEstablished(reason) if reason.contains("inconclusive"))
+        );
+        validate(&a, &ground, &f(0), p, CcmParityPolicy::Natural).unwrap();
+        assert!(matches!(recorded(), Outcome::NotEstablished(_)));
+        let excited = [1, 1, 0, 0, 0].map(f);
+        assert!(validate(&a, &excited, &f(2), p, CcmParityPolicy::Natural).is_err());
+        // Introduce a second exact zero. Residual inclusion still holds, but
+        // the wider threshold now counts two states and must not certify a gap.
+        a[24] = f(0);
+        assert!(validate(&a, &ground, &f(0), p, CcmParityPolicy::Natural).is_err());
+    }
 
     // Frozen allocating route: construct the same integer-reflection
     // congruence, then serialize every interval through exact rationals.
@@ -1177,6 +1280,31 @@ mod tests {
         assert!(direct_inertia_bounded(&zero, 1, p, first.rational_bytes, bytes).is_err());
         let next = direct_inertia_bounded(&zero, 1, p, first.rational_bytes, 2 * bytes).unwrap();
         assert_eq!(first.value, next.value);
+    }
+
+    #[test]
+    fn supervised_ground_index_checks_the_proof_despite_a_small_estimate_budget() {
+        let p = 128;
+        let matrix = [3, 0, 0, 0, 1, 0, 0, 0, 3].map(|x| Float::with_val(p, x));
+        let vector = [0, 1, 0].map(|x| Float::with_val(p, x));
+        let resources = xc_core::RunResources::with_memory_policy(1, 1, true).unwrap();
+        let _scope = resources.enter();
+        let messages = xc_core::MessageCapture::default();
+        xc_core::with_message_capture(Some(messages.clone()), || {
+            validate(
+                &matrix,
+                &vector,
+                &Float::with_val(p, 1),
+                p,
+                CcmParityPolicy::EvenSector,
+            )
+        })
+        .unwrap();
+        assert!(messages
+            .take()
+            .iter()
+            .any(|s| s.contains("estimated workspace")));
+        assert_eq!(resources.usage().working_bytes, 0);
     }
 
     #[test]

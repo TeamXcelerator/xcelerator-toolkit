@@ -390,9 +390,16 @@ fn update_schur_rows(
             ));
         }
         for (j, entry) in row.iter_mut().enumerate().skip(i) {
-            let value = update(i, j, entry, scratch)?;
-            value.validate()?;
-            *entry = value;
+            let result = update(i, j, entry, scratch).and_then(|value| {
+                value.validate()?;
+                Ok(value)
+            });
+            *entry = result.map_err(|error| match error {
+                IntervalError::Invalid(reason) => IntervalError::Invalid(format!(
+                    "Schur update failed at [{i}, {j}] after {start} eliminated columns (dimension {n}, precision {p}, workers {workers}): {reason}"
+                )),
+                other => other,
+            })?;
         }
         Ok(())
     };
@@ -594,7 +601,13 @@ pub fn point_matrix_inertia_at(
     // One owned interval matrix plus pivot columns, records, and
     // per-row parallel temporaries. At most n row updates are active.
     let needed = (2u128 * n as u128 * n as u128 + 64u128 * n as u128) * scalar_bytes;
-    if needed > u128::from(maximum_working_bytes) {
+    let resources = xc_core::RunResources::current();
+    if needed > u128::from(u64::MAX)
+        || (needed > u128::from(maximum_working_bytes)
+            && !resources.as_ref().is_some_and(|run| {
+                run.estimates_are_advisory() && run.maximum_bytes() == maximum_working_bytes
+            }))
+    {
         return Err(IntervalError::Inconclusive(
             "stored inertia exceeds explicit working-byte budget".into(),
         ));
@@ -611,8 +624,8 @@ pub fn point_matrix_inertia_at(
     // This helper owns the shifted matrix at every call site, including the
     // higher-precision generic source-count fallback. Admission must include
     // retained and concurrent working reservations, not just the explicit cap.
-    let _reservation = xc_core::RunResources::current()
-        .map(|resources| resources.try_reserve_working(needed as u64))
+    let _reservation = resources
+        .map(|resources| resources.try_reserve_estimated_working(needed as u64))
         .transpose()
         .map_err(|error| IntervalError::Inconclusive(error.to_string()))?;
     let threshold = I::from_float(shift, p)?;
@@ -636,6 +649,23 @@ pub fn point_matrix_inertia_at(
 #[cfg(test)]
 mod product_tests {
     use super::*;
+    #[test]
+    fn invalid_schur_cell_identifies_the_failing_update_and_stays_an_error() {
+        let mut a = vec![I::from_i64(1, 128); 9];
+        let result = update_schur_rows(&mut a, 3, 1, 128, |i, j, previous, _| {
+            if (i, j) == (1, 2) {
+                return Err(IntervalError::Invalid("test arithmetic failure".into()));
+            }
+            Ok(previous.clone())
+        });
+        let Err(IntervalError::Invalid(reason)) = result else {
+            panic!("invalid Schur cell was not rejected");
+        };
+        assert!(reason.contains("[1, 2] after 1 eliminated columns"));
+        assert!(reason.contains("dimension 3, precision 128, workers"));
+        assert!(reason.contains("test arithmetic failure"));
+    }
+
     fn scratch_values(p: u32) -> Vec<I> {
         let mut values = [(-7, -3), (-7, 0), (-7, 3), (0, 0), (0, 3), (2, 3)]
             .into_iter()
@@ -845,9 +875,18 @@ mod product_tests {
                 ));
             }
             for (j, entry) in row.iter_mut().enumerate().skip(i) {
-                let value = update(i, j, entry)?;
-                value.validate()?;
-                *entry = value;
+                // Compare the diagnostic location as well as the arithmetic error
+                // against the independent, allocating reference implementation.
+                let result = update(i, j, entry).and_then(|value| {
+                    value.validate()?;
+                    Ok(value)
+                });
+                *entry = result.map_err(|error| match error {
+                    IntervalError::Invalid(reason) => IntervalError::Invalid(format!(
+                        "Schur update failed at [{i}, {j}] after {start} eliminated columns (dimension {n}, precision {p}, workers {workers}): {reason}"
+                    )),
+                    other => other,
+                })?;
             }
             Ok(())
         };

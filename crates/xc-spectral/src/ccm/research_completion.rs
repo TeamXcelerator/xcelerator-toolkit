@@ -392,7 +392,11 @@ impl ReferencePreparation {
             }
         }
         if let Some(roots) = roots {
-            if !xc_cache::manifest_depends_on(&roots.secular_manifest, &state.manifest)? {
+            if !super::source_admission::secular_matches_state(
+                &roots.secular_manifest,
+                &state.manifest,
+                None,
+            )? {
                 bail!("reference preparation roots belong to another state");
             }
             source_precision = source_precision.max(roots.dataset.precision_bits);
@@ -786,7 +790,13 @@ fn comparisons(
         let scratch = (8 * (s.coefficients.len() + a.coefficients.len()) as u64 + 256)
             * (u64::from(p + 4096).div_ceil(8) + 64);
         if output > o.maximum_estimated_output_bytes
-            || o.maximum_working_bytes.is_some_and(|limit| scratch > limit)
+            || o.maximum_working_bytes.is_some_and(|limit| {
+                crate::ccm::capture_runtime::reject_projection(
+                    "research_completion",
+                    u128::from(scratch),
+                    u128::from(limit),
+                )
+            })
         {
             rr.outcome = "budget_limited".into();
             rr.notes.push(
@@ -937,15 +947,19 @@ pub(crate) fn band_single(
             .saturating_mul(u64::from(p).div_ceil(8) + 64),
     );
     let limit = o.maximum_working_bytes.unwrap_or(8 << 30);
-    if resident > limit {
+    if crate::ccm::capture_runtime::reject_projection(
+        "band recurrence",
+        u128::from(resident),
+        u128::from(limit),
+    ) {
         return Ok(unresolved(
             r,
             "band recurrence working memory budget exceeded",
         ));
     }
-    let arithmetic_bytes = (limit - resident) / 2;
-    let capacity =
-        ((limit - resident - arithmetic_bytes) / row_bytes.max(1)).min(d as u64) as usize;
+    let remaining = limit.saturating_sub(resident);
+    let arithmetic_bytes = remaining / 2;
+    let capacity = ((remaining - arithmetic_bytes) / row_bytes.max(1)).min(d as u64) as usize;
     let x = b
         .atoms
         .iter()
@@ -1240,10 +1254,11 @@ fn polynomial_root_window(
         .max()
         .unwrap_or(0);
     if span > 8_000_000
-        || (span.div_ceil(8) + 64)
-            .saturating_mul(coefficients.len() as u64)
-            .saturating_mul(16)
-            > maximum_bytes
+        || crate::ccm::capture_runtime::reject_projection(
+            "polynomial root window",
+            u128::from(span.div_ceil(8) + 64) * coefficients.len() as u128 * 16,
+            u128::from(maximum_bytes),
+        )
     {
         bail!("exact polynomial root window exceeds coefficient span or workspace budget");
     }

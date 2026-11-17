@@ -11,6 +11,15 @@ The default `CcmGroundIndexPolicy::Require` policy retains the released
 eigenpair semantic identity. Its ground-index proof must succeed. Existing
 compatible eigenpairs and their dependent artifacts remain eligible for reuse.
 
+When endpoint inertia is inconclusive, the required proof can also use the
+directed residual of the same stored matrix and vector. The residual encloses
+an eigenvalue. A conclusive inertia count of exactly one below a threshold
+above both that enclosure and the required neighbor probe identifies the
+simple ground state and certifies the recorded separation. The count applies
+to the requested subspace. If the wider probe cannot certify isolation, the
+solver continues the original precision ladder. Recorded-outcome replay keeps
+its original endpoint algorithm.
+
 The opt-in `RecordOutcome` policy uses
 `stored_state_residual_and_admitted_gap_v2` in its identity and resolution
 record, whether its ground-index proof succeeds or fails. Residual inclusion
@@ -70,6 +79,68 @@ evaluation preserves directed interval endpoints, accumulation order, and
 successful artifact identities. Separate phase timings identify table setup,
 integrals, pole/archimedean actions, and prime-event work.
 
+### Trusted local preparation handoff
+
+Automatic checkpoint reads remain build-specific. For an interrupted local
+execution, a caller that has independently reviewed the two builds for
+numerical compatibility and verified the original stage outputs can supply
+`XC_RESEARCH_RESUME_SHA256`. The value pins the exact bytes of `resume.json`
+in the checkpoint directory. Leave this unset for independent reproduction.
+Never accept a pin from the same untrusted source as the checkpoint data.
+
+The inventory has schema 1, `producer` and `consumer` checkpoint build digests,
+and optional `arithmetic` and `integrals` entries. Each entry gives the original
+request `identity` and an ordered `blocks` array of `file` and `payload` SHA-256
+digests. The reader derives the original identity from the current request
+and the declared producer. It verifies the original seals and bytes without
+rewriting them. Arithmetic accepts only the complete arithmetic input and
+checks the retained state. Integrals require the first guard, all modes in
+32-mode blocks, exact canonical directed endpoints and an explicit `policy`
+with `semantics` set to `uflow-partial-directed-v1`, `work`, `count`,
+`event_batch`, and `policies` for both backend settings. An incomplete or
+mismatched import fails. Higher guards generate their own quadrature rules.
+Prime prefixes created from an import have a separate inventory-bound key.
+
+The pin attests to the caller's choice of completed local inputs. It does
+not prove their numerical correctness or independently recover old quadrature
+table digests. Only use it with separately trusted evidence of the original
+execution. It cannot authorize a refresh to reuse stale inputs. The u-flow
+handoff requires computed assurance and the reuse route. The ordinary
+automatic partial-block lookup still derives its key from the actual rules.
+When a pin is set, automatic arithmetic preparation, u-flow computation
+and u-flow decoding errors propagate to the caller. A handoff never
+supplies a diagnostic verdict, certificate or publication authorization. Check the capture receipt and coverage after recovery.
+
+### Compact parity proofs
+
+Fresh compact production streams exact raw and canonical matrix digests.
+It checks directed full inertia twice, including the pivot enclosures,
+before projecting parity sectors. It then replays the six shifted counts
+against the projections. Dense decimal matrices need not coexist with those
+solves. Independent compact verification still assembles the original
+components and checks all seven counts from the recorded commitments.
+If two mirrored entries differ during independent compact reconstruction,
+verification reports the component and indices, discards the entire assembly,
+and rebuilds once. The replacement must satisfy exact symmetry, all original
+digest commitments and every count. Repeated asymmetry and other verification
+failures stop the replay. No averaging or tolerance is applied.
+A failed Schur update reports the affected cell, the number of eliminated
+columns, matrix dimension, working precision and worker count. An invalid
+interval is an arithmetic failure. Only an inconclusive count can trigger
+the automatic increase in assembly precision.
+
+### Transform precision
+
+Complex samples, observable budgets and resolution budgets use a doubling
+guard ladder starting at 64 bits. The default ceiling is the next power of
+two at or above the requested precision plus 64 bits, with a 4096-bit
+minimum. These diagnostics retain partially resolved results. The selected
+ceiling enters their request before lookup and also identifies complex row
+checkpoints. Thus an older capped result cannot mask a longer ladder.
+`XC_TRANSFORM_MAX_GUARD_BITS` selects the same explicit ceiling for those
+diagnostics. Increasing the arithmetic limit cannot supply missing data or
+establish external source assumptions.
+
 Signed and indexed finite transforms first use the legacy 4096-bit guard
 policy and its existing artifact identity. If that arithmetic exhausts its
 precision ladder, an extended attempt uses a distinct identity containing its
@@ -93,6 +164,9 @@ diagnostic workspaces. Estimates describe runtime allocation, not serialized
 bytes. They do not include every temporary,
 allocator overhead, native-library cache, or process allocation, and are not an
 RSS guarantee. Use an external process supervisor for a hard memory ceiling.
+The [supervised memory policy](ULTRA_COMPLETENESS.md#memory-policy) keeps
+the full numerical estimates visible while allowing required work to proceed
+above the projected budget. Explicit run owners choose their own policy.
 
 A retained run limits its memo to one quarter of its capture memory budget.
 Caller-held shared values remain charged after memo eviction. Dropping the final

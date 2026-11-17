@@ -27,7 +27,7 @@ pub fn certify_production_complete_positive_ccm_roots_at_cutoff(
         weights,
         cutoff,
         modes,
-        target,
+        Some(target),
         precision_bits,
         isolation_bits,
         interval_newton,
@@ -80,7 +80,7 @@ fn positive_bound(source: &CertifiedSecularFunction) -> Result<Rational> {
     let _reservation = xc_core::RunResources::current()
         .as_ref()
         .map(|resources| {
-            resources.try_reserve_working(
+            resources.try_reserve_estimated_working(
                 u64::try_from(scratch_bytes)
                     .map_err(|_| xc_core::ConfigError::new("Cauchy scalar scratch exceeds u64"))?,
             )
@@ -110,19 +110,23 @@ pub(super) fn certify_with_source(
     weights: &[Float],
     cutoff: &str,
     modes: usize,
-    target: &IndependentCcmRootTarget,
+    // Without a rank request, select the entire independently counted census.
+    target: Option<&IndependentCcmRootTarget>,
     precision_bits: u32,
     isolation_bits: u32,
     interval_newton: &IntervalNewtonOptions,
 ) -> Result<ProductionIndependentCcmRootCertificate> {
-    let (first, last) = match target {
-        IndependentCcmRootTarget::Prefix { count } if *count > 0 => (1, *count),
-        IndependentCcmRootTarget::IndexRange { first, last } if *first > 0 && first <= last => {
-            (*first, *last)
-        }
-        _ => bail!(
-            "complete-positive certification requires a nonempty positive ordinal prefix/range"
-        ),
+    let requested = match target {
+        None => None,
+        Some(target) => Some(match target {
+            IndependentCcmRootTarget::Prefix { count } if *count > 0 => (1, *count),
+            IndependentCcmRootTarget::IndexRange { first, last } if *first > 0 && first <= last => {
+                (*first, *last)
+            }
+            _ => bail!(
+                "complete-positive certification requires a nonempty positive ordinal prefix/range"
+            ),
+        }),
     };
     let lower = Rational::from(0);
     let upper = positive_bound(source)?;
@@ -132,6 +136,10 @@ pub(super) fn certify_with_source(
         || !window.count.square_free
     {
         bail!("complete-positive finite source count did not reconcile");
+    }
+    let (first, last) = requested.unwrap_or((1, window.roots.len()));
+    if last == 0 {
+        bail!("complete finite source has no positive movable roots");
     }
     if last > window.roots.len() {
         bail!(
@@ -152,7 +160,7 @@ pub(super) fn certify_with_source(
         precision_bits,
         isolation_bits,
         interval_newton: interval_newton.clone(),
-        target: target.clone(),
+        target: target.cloned().unwrap_or(IndependentCcmRootTarget::Prefix { count: last }),
         lower_bound: lower.to_string(),
         upper_bound: upper.to_string(),
         positive_roots_before_window: 0,

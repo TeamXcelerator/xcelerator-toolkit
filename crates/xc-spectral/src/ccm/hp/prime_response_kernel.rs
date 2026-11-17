@@ -102,6 +102,21 @@ pub(super) fn reserve_optional(bytes: u128) -> Option<xc_core::MemoryReservation
         .try_reserve_retained(bytes.try_into().ok()?)
         .ok()
 }
+// The explicit CUDA route requires the batch. Only its host estimates
+// can be advisory. The configured device workspace remains a hard limit.
+fn supervised_batch(required: bool) -> bool {
+    required && xc_core::RunResources::current().is_some_and(|run| run.estimates_are_advisory())
+}
+
+fn reserve_batch(bytes: u128, supervised: bool) -> Option<xc_core::MemoryReservation> {
+    if !supervised {
+        return reserve_optional(bytes);
+    }
+    xc_core::RunResources::current()?
+        .try_reserve_estimated_working(bytes.try_into().ok()?)
+        .ok()
+}
+
 impl<'a> CoefficientSource<'a> {
     pub(super) fn new(exact: &'a [Rational], modes: usize, available: u128) -> Self {
         let mut source = Self {
@@ -515,10 +530,11 @@ fn standalone_preparation_plan(
         ))
     });
     let normalization = vector.len() as u128 * (u128::from(base).div_ceil(8) + 96);
-    if normalization > available.min(optional) {
+    let supervised = supervised_batch(gpu_workspace_cap > 0);
+    if normalization > available.min(optional) && !supervised {
         return Err(admission(format!("standalone prime-response normalization requires {normalization} bytes; live available={available}")));
     }
-    let _reservation = reserve_optional(normalization).ok_or_else(|| {
+    let _reservation = reserve_batch(normalization, supervised).ok_or_else(|| {
         admission("standalone prime-response normalization cannot reserve live workspace".into())
     })?;
     let exponent = vector
@@ -566,6 +582,18 @@ fn admit_standalone_preparation(
     let gpu_workspace = gpu_workspace_cap
         .min(available.saturating_sub(minimum))
         .min(optional.saturating_sub(minimum_optional));
+    if allowed > 0 && gpu_workspace < gpu_workspace_cap && supervised_batch(true) {
+        let host = minimum
+            .max(minimum_optional)
+            .saturating_add(gpu_workspace_cap);
+        if u64::try_from(host).is_ok() {
+            xc_core::progress_message!("warning: prime-response host projection {host} exceeds available batch headroom; continuing with one worker under external memory limit");
+            return Ok(StandalonePreparation {
+                workers: 1,
+                gpu_workspace: Some(gpu_workspace_cap),
+            });
+        }
+    }
     if gpu_workspace_cap > 0 && gpu_workspace == 0 {
         return Err(anyhow::anyhow!("standalone prime-response cannot admit host preparation and GPU product workspace: host_required={minimum}, live_available={available}, optional_required={minimum_optional}, optional_available={optional}")
             .context(xc_numerics::rational_interval_product::ContractionAdmission));
@@ -615,6 +643,7 @@ fn evaluate_event_batch_admitted(
     gpu_workspace: Option<u128>,
 ) -> Result<Option<BatchOutcomes>> {
     let strict_gpu = gpu::requires_batch()?;
+    let supervised = supervised_batch(strict_gpu);
     let prepare = || {
         let base = vector
             .iter()
@@ -631,18 +660,21 @@ fn evaluate_event_batch_admitted(
         let budget = super::source_working_budget()?;
         let normalized_bytes = vector.len() as u128 * (u128::from(base).div_ceil(8) + 96);
         anyhow::ensure!(
-            scratch + normalized_bytes <= budget && normalized_bytes <= optional_workspace_bytes,
+            supervised
+                || (scratch + normalized_bytes <= budget
+                    && normalized_bytes <= optional_workspace_bytes),
             "standalone prime-response normalization exceeds optional workspace"
         );
         // Admit the new outer Float buffer before allocating it. It is dropped
         // at the end of this preparation closure, before the independently
         // checked batch adapter constructs its own normalized copy.
-        let _normalization_reservation = reserve_optional(normalized_bytes).ok_or_else(|| {
-            anyhow::anyhow!(
-                "standalone prime-response normalization cannot reserve optional workspace"
-            )
-            .context(xc_numerics::rational_interval_product::ContractionAdmission)
-        })?;
+        let _normalization_reservation =
+            reserve_batch(normalized_bytes, supervised).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "standalone prime-response normalization cannot reserve optional workspace"
+                )
+                .context(xc_numerics::rational_interval_product::ContractionAdmission)
+            })?;
         let exponent = vector
             .iter()
             .filter_map(Float::get_exp)
@@ -660,8 +692,9 @@ fn evaluate_event_batch_admitted(
         // The checked batch adapter independently binds its exact source. Both
         // owners coexist during that check, so admit their overlap explicitly.
         anyhow::ensure!(
-            scratch + 2 * exact_bytes + normalized_bytes <= budget
-                && exact_bytes + normalized_bytes <= optional_workspace_bytes,
+            supervised
+                || (scratch + 2 * exact_bytes + normalized_bytes <= budget
+                    && exact_bytes + normalized_bytes <= optional_workspace_bytes),
             "standalone prime-response batch preparation exceeds optional workspace"
         );
         crate::ccm::certified_roots::boundary::response_points(
@@ -1026,7 +1059,7 @@ fn evaluate_prepared_event_batch_with_gpu_workspace(
         .max(p);
     let bytes = workspace_bytes(vector.len(), base, parallel);
     let budget = super::source_working_budget()?;
-    if bytes > budget {
+    if crate::ccm::capture_runtime::reject_projection("prime-response action", bytes, budget) {
         bail!("prime-response action exceeds workspace budget");
     }
     let exponent = vector
@@ -1049,13 +1082,17 @@ fn evaluate_prepared_event_batch_with_gpu_workspace(
         bytes,
         budget,
     )?;
-    let available = budget - bytes - exact.workspace_bytes;
+    let available = budget.saturating_sub(bytes + exact.workspace_bytes);
     anyhow::ensure!(
         prepared.modes == n_modes && prepared.exact == exact.values.as_slice(),
         "prime-response prepared source mismatch"
     );
     anyhow::ensure!(
-        prepared.storage_bytes <= available,
+        !crate::ccm::capture_runtime::reject_projection(
+            "prime-response prepared source",
+            prepared.storage_bytes,
+            available
+        ),
         "prime-response prepared source exceeds workspace budget"
     );
     let extra = batch_extra_bytes(events.len(), vector.len(), n_modes, base, parallel);
@@ -1063,9 +1100,17 @@ fn evaluate_prepared_event_batch_with_gpu_workspace(
         events.len() as u128 * (vector.len() as u128 + 5) * (u128::from(p).div_ceil(8) + 128);
     // The caller's exact source stays live alongside this precision-dependent
     // admission. Its outer table/scratch headroom has not charged this owner.
-    let optional_available = (available - prepared.storage_bytes)
+    let optional_available = available
+        .saturating_sub(prepared.storage_bytes)
         .min(optional_workspace_bytes.saturating_sub(exact.workspace_bytes));
-    if extra + result_bytes > optional_available {
+    let supervised = supervised_batch(strict_gpu);
+    if supervised && extra + result_bytes > optional_available {
+        xc_core::progress_message!(
+            "warning: prime-response host batch projection {} exceeds {optional_available} available bytes; continuing under external memory limit",
+            extra + result_bytes,
+        );
+    }
+    if extra + result_bytes > optional_available && !supervised {
         return batch_unavailable(
             strict_gpu,
             format!(
@@ -1074,7 +1119,7 @@ fn evaluate_prepared_event_batch_with_gpu_workspace(
             ),
         );
     }
-    let Some(result_reservation) = reserve_optional(result_bytes) else {
+    let Some(result_reservation) = reserve_batch(result_bytes, supervised) else {
         return batch_unavailable(
             strict_gpu,
             format!(
@@ -1082,7 +1127,7 @@ fn evaluate_prepared_event_batch_with_gpu_workspace(
             ),
         );
     };
-    let Some(_temporary_reservation) = reserve_optional(extra) else {
+    let Some(_temporary_reservation) = reserve_batch(extra, supervised) else {
         return batch_unavailable(
             strict_gpu,
             format!(
@@ -1167,8 +1212,12 @@ fn evaluate_prepared_event_batch_with_gpu_workspace(
                     p,
                     work,
                     parallel,
-                    (optional_available - extra - result_bytes)
-                        .min(gpu_workspace.unwrap_or(u128::MAX)),
+                    if supervised {
+                        gpu_workspace.unwrap_or(gpu::admission_configuration()?.1)
+                    } else {
+                        (optional_available - extra - result_bytes)
+                            .min(gpu_workspace.unwrap_or(u128::MAX))
+                    },
                 )
             };
             #[cfg(test)]
@@ -1309,7 +1358,7 @@ fn evaluate_impl(
         .max(p);
     let bytes = workspace_bytes(vector.len(), base, parallel);
     let budget = super::source_working_budget()?;
-    if bytes > budget {
+    if crate::ccm::capture_runtime::reject_projection("prime-response action", bytes, budget) {
         bail!("prime-response action exceeds workspace budget");
     }
     let exponent = vector
@@ -1332,7 +1381,7 @@ fn evaluate_impl(
         bytes,
         budget,
     )?;
-    let available = budget - bytes - exact.workspace_bytes;
+    let available = budget.saturating_sub(bytes + exact.workspace_bytes);
     let local;
     let source = if let Some(source) = prepared {
         anyhow::ensure!(
@@ -1340,7 +1389,11 @@ fn evaluate_impl(
             "prime-response prepared source mismatch"
         );
         anyhow::ensure!(
-            source.storage_bytes <= available,
+            !crate::ccm::capture_runtime::reject_projection(
+                "prime-response prepared source",
+                source.storage_bytes,
+                available
+            ),
             "prime-response prepared source exceeds workspace budget"
         );
         source
@@ -1479,6 +1532,22 @@ mod tests {
                     .is::<xc_numerics::rational_interval_product::ContractionAdmission>()
             );
         }
+    }
+
+    #[test]
+    fn supervised_host_estimates_preserve_the_configured_gpu_limit() {
+        let run = xc_core::RunResources::with_memory_policy(8, 4, true).unwrap();
+        let _scope = run.enter();
+        let plan = admit_standalone_preparation(4, 8, 8, 1024, |_| Ok(16), |_| Ok(12)).unwrap();
+        assert_eq!(plan.workers, 1);
+        assert_eq!(plan.gpu_workspace, Some(1024));
+        assert!(reserve_batch(16, supervised_batch(false)).is_none());
+        let batch = reserve_batch(16, supervised_batch(true)).unwrap();
+        assert_eq!(run.usage().working_bytes, 16);
+        drop(batch);
+        assert_eq!(run.usage().working_bytes, 0);
+        run.cancel();
+        assert!(reserve_batch(16, supervised_batch(true)).is_none());
     }
 
     #[test]

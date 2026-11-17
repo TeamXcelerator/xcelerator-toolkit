@@ -220,7 +220,7 @@ impl ClusterPreparationAssessment {
         if !self.source_eigenpair.validate()
             || !self.source_matrix.validate()
             || !self.evidence_digest.validate()
-            || !(1..=16).contains(&self.requested_eigenpairs_per_sector)
+            || self.requested_eigenpairs_per_sector == 0
             || !["selected", "complete_qr", "cross_checked"]
                 .contains(&self.eigenvalue_route.as_str())
             || !["automatic_sector_attempt", "declared_prior_capture_policy"]
@@ -232,10 +232,23 @@ impl ClusterPreparationAssessment {
         {
             bail!("invalid cluster preparation assessment");
         }
+        if self.origin == "automatic_sector_attempt"
+            && self.evidence_digest
+                != ContentDigest::sha256_json(&serde_json::json!({
+                    "source_eigenpair": self.source_eigenpair, "source_matrix": self.source_matrix,
+                    "source_precision_bits": self.source_precision_bits,
+                    "requested_eigenpairs_per_sector": self.requested_eigenpairs_per_sector,
+                    "eigenvalue_route": self.eigenvalue_route, "reason": self.reason,
+                }))?
+        {
+            bail!(
+                "cluster preparation assessment evidence differs from its automatic sector attempt"
+            );
+        }
         Ok(())
     }
 
-    fn matches(&self, s: &RetainedState, m: &RetainedMatrix<'_>) -> Result<()> {
+    pub(crate) fn matches(&self, s: &RetainedState, m: &RetainedMatrix<'_>) -> Result<()> {
         self.validate()?;
         if self.source_eigenpair != s.manifest.content_digest
             || self.source_matrix != m.manifest.content_digest
@@ -829,6 +842,8 @@ pub struct AnalysisRow {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExtendedAnalysis {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub execution_budget_limited: bool,
     pub diagnostic: String,
     pub outcome: String,
     pub reason: Option<String>,
@@ -856,6 +871,7 @@ const ENERGY_ASSURANCE: &str = "finite_stored_point_arithmetic_enclosures; exclu
 const ASSURANCE: &str = "point_diagnostics_only; external_inputs_and_allowances_not_certified; no_RH_or_ground_selection_premise";
 pub(super) fn report(id: &str, s: &RetainedState, o: &ExtensionOptions) -> ExtendedAnalysis {
     ExtendedAnalysis {
+        execution_budget_limited: false,
         diagnostic: id.into(),
         outcome: "point_measurement".into(),
         reason: None,
@@ -1038,7 +1054,13 @@ fn compactness(s: &RetainedState, o: &ExtensionOptions) -> Result<ExtendedAnalys
     let scratch = 32u64
         * (s.coefficients.len() as u64 + 64)
         * ((u64::from(p.max(s.precision)) + 4096).div_ceil(8) + 128);
-    if o.maximum_working_bytes.is_some_and(|limit| scratch > limit) {
+    if o.maximum_working_bytes.is_some_and(|limit| {
+        crate::ccm::capture_runtime::reject_projection(
+            "extended_research",
+            u128::from(scratch),
+            u128::from(limit),
+        )
+    }) {
         return Ok(unresolved(
             r,
             "compactness arithmetic scratch estimate exceeds explicit working-byte budget",
@@ -1118,7 +1140,13 @@ fn weighted_projection(
             + (t.basis_values.len() as u64 + 6) * (t.values.len() as u64)
             + 64)
         * ((u64::from(base) + 4096).div_ceil(8) + 128);
-    if o.maximum_working_bytes.is_some_and(|limit| scratch > limit) {
+    if o.maximum_working_bytes.is_some_and(|limit| {
+        crate::ccm::capture_runtime::reject_projection(
+            "extended_research",
+            u128::from(scratch),
+            u128::from(limit),
+        )
+    }) {
         return Ok(unresolved(
             r,
             "weighted profile scratch estimate exceeds explicit working-byte budget",
@@ -1436,7 +1464,13 @@ fn arithmetic_energy_reserved(
     let scratch = energy_math::workspace_bytes(s, i, p)?
         .checked_add(metadata_bytes)
         .ok_or_else(|| anyhow::anyhow!("arithmetic energy scratch estimate overflow"))?;
-    if o.maximum_working_bytes.is_some_and(|limit| scratch > limit) {
+    if o.maximum_working_bytes.is_some_and(|limit| {
+        crate::ccm::capture_runtime::reject_projection(
+            "extended_research",
+            u128::from(scratch),
+            u128::from(limit),
+        )
+    }) {
         return Ok(unresolved(
             r,
             "arithmetic energy scratch estimate exceeds explicit working-byte budget",
@@ -1530,35 +1564,47 @@ fn directional(
         ));
     }
     let p = o.working_precision_bits;
+    let maximum_guard = directional_math::guards(p).next_back().unwrap();
+    let mut resources: Vec<_> = xc_core::RunResources::current().into_iter().collect();
     if let Some(limit) = o.maximum_working_bytes {
-        // Count only the scalars the directional measurement holds: the
-        // perturbation operators and derivative actions of the input, not
-        // the whole serialized input (atoms, samples and tail forms are unused).
-        let input_scalars = input.map_or(Ok(0), |i| -> Result<u128> {
-            let actions = i
-                .run_once
-                .as_ref()
-                .map(|run| serde_json::to_value(&run.derivative_actions))
-                .transpose()?;
-            Ok(json_scalars(&serde_json::to_value(&i.perturbations)?)
-                + actions.as_ref().map_or(0, json_scalars))
-        })?;
-        let cells =
-            (m.entries.len() as u128 + input_scalars + 32 * s.coefficients.len() as u128 + 256)
-                * 16;
-        let estimate = cells * (u128::from(p + 4096).div_ceil(8) + 64);
-        if estimate > u128::from(limit) {
-            return Ok(unresolved(
-                r,
-                "directional maximum-guard scratch estimate exceeds explicit working-byte budget",
-            ));
+        if resources.first().is_none_or(|r| limit < r.maximum_bytes()) {
+            resources.push(xc_core::RunResources::new(limit)?);
+        }
+        let projection = (m.entries.len() as u128 + 32 * s.coefficients.len() as u128)
+            * 16
+            * (u128::from(p + maximum_guard).div_ceil(8) + 64);
+        if projection > u128::from(limit) {
+            xc_core::progress_message!("directional full-matrix workspace projection {projection} exceeds {limit} bytes; streaming Tau with per-rung reservations");
         }
     }
+    let mut parsed = 1u128;
+    if let Some(input) = input {
+        if p < input.precision_bits {
+            bail!("directional source precision reduction");
+        }
+        for op in &input.perturbations {
+            parsed += 1 + op.diagonal.len() as u128 + op.dense.len() as u128;
+            for term in &op.rank_one {
+                parsed += 1 + term.vector.len() as u128;
+            }
+        }
+        if let Some(run) = &input.run_once {
+            parsed += run
+                .derivative_actions
+                .iter()
+                .map(|a| 1 + a.action.len() as u128)
+                .sum::<u128>();
+        }
+    }
+    let _parsed =
+        directional_math::reserve(&resources, parsed * (u128::from(p).div_ceil(8) + 128))?;
+    let sources = directional_math::Sources::new(s, m, input)?;
     // Explicit arithmetic work budget. Every omitted row remains in the report.
     let limit = o.maximum_directional_rows;
     r.convention="even finite state; tau=(t*log(C)/(2*pi))^2; x=(tau-j^2)^-1*v-v*(v^T(tau-j^2)^-1*v); kappa=x^T(Tau-EI)x; response ratios conditional on simple-minimum/root/source hypotheses and measured ||(A-E)z-c*P*R*1||/||(A-E)z||<=2^(-source_precision/2), c least-squares; this numerical rule does not prove exact displacement".into();
     let checkpoints = super::capture_runtime::Checkpoints::new(&(
-        "directional-rows-v4-displacement-rule",
+        "directional-rows-v5-adaptive-guards",
+        maximum_guard,
         &s.manifest.content_digest,
         &m.manifest.content_digest,
         &roots.manifest.content_digest,
@@ -1585,7 +1631,8 @@ fn directional(
             let measured = match directional_math::measure(
                 s,
                 m,
-                input,
+                &sources,
+                &resources,
                 t,
                 roots.dataset.precision_bits,
                 p,
@@ -1598,7 +1645,7 @@ fn directional(
                 }
                 directional_math::Outcome::GuardExhausted => {
                     rr.outcome = "cancellation_limited".into();
-                    rr.notes.push("carrier separation or arithmetic width unresolved within 4096 guard bits; measurements withheld".into());
+                    rr.notes.push(format!("carrier separation or arithmetic width unresolved within {maximum_guard} guard bits; measurements withheld"));
                     return Ok(rr);
                 }
             };
@@ -1752,7 +1799,13 @@ fn cluster_preparation_report(
     // Borrow the authenticated matrix. Only one matrix row's exact products,
     // three vectors, and the point report are additional live allocations.
     let scratch = (8 * n as u64 + 1024) * (u64::from(p).div_ceil(4) + 128);
-    if o.maximum_working_bytes.is_some_and(|limit| scratch > limit) {
+    if o.maximum_working_bytes.is_some_and(|limit| {
+        crate::ccm::capture_runtime::reject_projection(
+            "extended_research",
+            u128::from(scratch),
+            u128::from(limit),
+        )
+    }) {
         return Ok(unresolved(
             r,
             "retained cluster assessment exceeds explicit working-byte budget",
@@ -1882,7 +1935,13 @@ fn cluster(
     let vectors = 1 + i.cluster.len() + i.previous_cluster.len();
     let scratch = (8u64 * (vectors as u64) * (2 * modes as u64 + 1) + 8192)
         * ((u64::from(p) + 4096).div_ceil(8) + 128);
-    if o.maximum_working_bytes.is_some_and(|limit| scratch > limit) {
+    if o.maximum_working_bytes.is_some_and(|limit| {
+        crate::ccm::capture_runtime::reject_projection(
+            "extended_research",
+            u128::from(scratch),
+            u128::from(limit),
+        )
+    }) {
         return Ok(unresolved(
             r,
             "finite cluster scratch estimate exceeds explicit working-byte budget",
@@ -1971,6 +2030,7 @@ fn resolution(
     roots: Option<&RetainedRoots>,
     o: &ExtensionOptions,
     input: Option<&ExternalResearchInputs>,
+    maximum_guard: u32,
 ) -> Result<ExtendedAnalysis> {
     use super::retained_evidence::{
         finite_math::{abs, decimal},
@@ -1990,18 +2050,26 @@ fn resolution(
     if reference.is_empty() && roots.is_none() {
         return Ok(missing(r, "retained roots or reference ordinates required"));
     }
-    let scratch = (8 * s.coefficients.len() as u64 + 256) * (u64::from(p + 4096).div_ceil(8) + 64);
-    if o.maximum_working_bytes.is_some_and(|limit| scratch > limit) {
+    let scratch =
+        (8 * s.coefficients.len() as u64 + 256) * (u64::from(p + maximum_guard).div_ceil(8) + 64);
+    if o.maximum_working_bytes.is_some_and(|limit| {
+        crate::ccm::capture_runtime::reject_projection(
+            "extended_research",
+            u128::from(scratch),
+            u128::from(limit),
+        )
+    }) {
         return Ok(unresolved(
             r,
             "resolution maximum-guard scratch exceeds explicit working-byte budget",
         ));
     }
     let _workspace = super::capture_runtime::reserve_working(u128::from(scratch))?;
-    let Some(curvature) = transform_math::curvature(&s.cutoff, p)? else {
+    let Some(curvature) = transform_math::curvature_with_guard_limit(&s.cutoff, p, maximum_guard)?
+    else {
         return Ok(unresolved(
             r,
-            "finite curvature unresolved within 4096 guard bits",
+            &format!("finite curvature unresolved within {maximum_guard} guard bits"),
         ));
     };
     upper(&mut r.values, "finite_curvature_expression", &curvature, p)?;
@@ -2044,14 +2112,16 @@ fn resolution(
             continue;
         };
         let t = scalar(&t, point_precision)?;
-        let measured = if reference.is_empty() {
-            transform_math::measure_root(s, &t, p)?
-        } else {
-            transform_math::measure(s, &t, p)?
-        };
+        let measured = transform_math::measure_with_guard_limit(
+            s,
+            &t,
+            p,
+            maximum_guard,
+            reference.is_empty(),
+        )?;
         let Some(m) = measured else {
             rr.outcome = "cancellation_limited".into();
-            rr.notes.push("finite transform enclosure unresolved within 4096 guard bits; all budget claims withheld".into());
+            rr.notes.push(format!("finite transform enclosure unresolved within {maximum_guard} guard bits; all budget claims withheld"));
             contiguous = false;
             r.rows.push(rr);
             continue;
@@ -2283,9 +2353,13 @@ fn allowance(
         ));
     };
     let p = o.working_precision_bits;
-    if o.maximum_working_bytes
-        .is_some_and(|limit| 128 * (u64::from(p + 4096).div_ceil(8) + 64) > limit)
-    {
+    if o.maximum_working_bytes.is_some_and(|limit| {
+        crate::ccm::capture_runtime::reject_projection(
+            "maximum-guard scratch",
+            u128::from(128 * (u64::from(p + 4096).div_ceil(8) + 64)),
+            u128::from(limit),
+        )
+    }) {
         return Ok(unresolved(
             r,
             "allowance maximum-guard scratch exceeds explicit working-byte budget",
@@ -2353,16 +2427,6 @@ pub(super) fn capture_external_source_with_parents(
         },
     )
 }
-/// Number of numeric scalars (strings or numbers) in a JSON value.
-fn json_scalars(value: &serde_json::Value) -> u128 {
-    match value {
-        serde_json::Value::String(_) | serde_json::Value::Number(_) => 1,
-        serde_json::Value::Array(items) => items.iter().map(json_scalars).sum(),
-        serde_json::Value::Object(items) => items.values().map(json_scalars).sum(),
-        _ => 0,
-    }
-}
-
 /// Execution-budget refusals are retryable outcomes, never reusable observations.
 /// Requested row coverage and mathematical conditional-budget results remain
 /// material evidence; only the producer's explicit execution refusal messages
@@ -2371,7 +2435,8 @@ fn execution_budget_limited(analysis: &ExtendedAnalysis) -> bool {
     let limited = |text: &str| {
         text.contains("working-byte budget") || text.contains("exceeds XC_RESEARCH_BASIS_BYTES")
     };
-    analysis.reason.as_deref().is_some_and(limited)
+    analysis.execution_budget_limited
+        || analysis.reason.as_deref().is_some_and(limited)
         || analysis
             .rows
             .iter()
@@ -2405,6 +2470,20 @@ pub fn capture_extended(
     )
 }
 
+fn validate_external_cluster_origin(
+    id: &str,
+    input: Option<&ExternalResearchInputs>,
+) -> Result<()> {
+    if id.trim_end_matches("_full") == "spectral_cluster"
+        && input
+            .and_then(|i| i.cluster_preparation_assessment.as_ref())
+            .is_some_and(|a| a.origin == "automatic_sector_attempt")
+    {
+        bail!("automatic sector absence requires a witnessed live sector attempt; supply retained sector vectors or an explicit capture policy");
+    }
+    Ok(())
+}
+
 /// [`capture_extended`] with the run's own sector-gap certificate and its
 /// manifest. Capture preflight and the transform enclosure use it when the
 /// external input supplies no certificate. The certificate is bound to their
@@ -2425,6 +2504,7 @@ pub fn capture_extended_with_certificate(
     parent_manifests: &[ArtifactManifest],
     cache: &ArtifactCacheContext<'_>,
 ) -> Result<ArtifactExecutionCacheResult<ResearchRecord<ExtendedAnalysis>>> {
+    validate_external_cluster_origin(id, input)?;
     capture_extended_prepared(
         id,
         s,
@@ -2452,6 +2532,7 @@ pub fn capture_extended_with_certificate_ref(
     parent_manifests: &[ArtifactManifest],
     cache: &ArtifactCacheContext<'_>,
 ) -> Result<ArtifactExecutionCacheResult<ResearchRecord<ExtendedAnalysis>>> {
+    validate_external_cluster_origin(id, input)?;
     capture_extended_prepared_ref(
         id,
         s,
@@ -2511,7 +2592,23 @@ pub(crate) fn extended_compute(
         run_certificate.map(SectorGapCertificateRef::Full),
         directional_source,
         budget_exceeded,
+        diagnostic_guard_limit(id, options.working_precision_bits)?,
     )
+}
+
+fn diagnostic_guard_limit(id: &str, requested: u32) -> Result<u32> {
+    if matches!(
+        id,
+        "complex_transform" | "observable_budget" | "resolution_budget"
+    ) {
+        transform_math::configured_maximum_guard_bits(requested)
+    } else {
+        Ok(transform_math::LEGACY_MAXIMUM_GUARD_BITS)
+    }
+}
+
+fn transform_precision_admitted(used: &Float, p: u32, maximum: u32) -> Result<bool> {
+    Ok(transform_math::guards(maximum)?.any(|guard| used == &(p + guard)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2525,6 +2622,7 @@ pub(crate) fn extended_compute_with_certificate_ref(
     run_certificate: Option<SectorGapCertificateRef<'_>>,
     directional_source: Option<&ExtendedAnalysis>,
     budget_exceeded: bool,
+    maximum_transform_guard: u32,
 ) -> Result<ExtendedAnalysis> {
     let _stage = super::capture_runtime::Stage::new(format!("{id} compute"));
     if budget_exceeded {
@@ -2543,7 +2641,7 @@ pub(crate) fn extended_compute_with_certificate_ref(
         "directional_response" => directional(s, m, roots, options, input),
         "weighted_tail" => super::atom_research::weighted_report(s, options, input),
         "spectral_cluster" => cluster(s, m, options, input),
-        "resolution_budget" => resolution(s, roots, options, input),
+        "resolution_budget" => resolution(s, roots, options, input, maximum_transform_guard),
         "energy_allowance" => allowance(s, options, input),
         _ if super::research_completion::DIAGNOSTICS.contains(&id) => match run_certificate {
             Some(SectorGapCertificateRef::Compact(_)) => {
@@ -2570,9 +2668,16 @@ pub(crate) fn extended_compute_with_certificate_ref(
                 }),
             ),
         },
-        _ => {
-            super::convergence_capture::analyze(id, s, m, roots, options, input, directional_source)
-        }
+        _ => super::convergence_capture::analyze(
+            id,
+            s,
+            m,
+            roots,
+            options,
+            input,
+            directional_source,
+            maximum_transform_guard,
+        ),
     }
 }
 
@@ -2638,6 +2743,10 @@ pub(crate) fn capture_extended_prepared_ref(
     } else {
         transform_math::LEGACY_MAXIMUM_GUARD_BITS
     };
+    // These three diagnostics retain partial results, including per-row failure
+    // reasons. Select the policy before lookup so a capped record cannot mask
+    // higher-precision work, and never stage two attempts for the same request.
+    let first_guard = diagnostic_guard_limit(id, options.working_precision_bits)?;
     let exhausted = std::cell::Cell::new(false);
     let first = capture_extended_prepared_with_transform_guard(
         id,
@@ -2650,7 +2759,7 @@ pub(crate) fn capture_extended_prepared_ref(
         parent_manifests,
         cache,
         prepared,
-        transform_math::LEGACY_MAXIMUM_GUARD_BITS,
+        first_guard,
         &exhausted,
     );
     if maximum > transform_math::LEGACY_MAXIMUM_GUARD_BITS
@@ -2696,6 +2805,13 @@ fn capture_extended_prepared_with_transform_guard(
     let effective_options = effective_options(options, &resource_policy);
     let options = &effective_options;
     options.validate(s)?;
+    if matches!(id, "directional_response" | "root_transport")
+        && input
+            .and_then(|i| i.run_once.as_ref())
+            .is_some_and(|run| run.automatic_u_flow_failed)
+    {
+        bail!("required automatic u-flow response unavailable");
+    }
     let external_values = input_contract::external_values(id, input)?;
     // Unused optional sources never enter admission, keying or computation.
     let input = external_values.as_ref().and(input);
@@ -2711,14 +2827,18 @@ fn capture_extended_prepared_with_transform_guard(
     let mut sources = vec![s.manifest.clone()];
     if let Some(m) = m {
         m.match_state(s)?;
-        sources.extend(matrix_ancestry(s, m, parent_manifests, cache)?);
+        matrix_ancestry(s, m, parent_manifests, cache)?;
         sources.push(m.manifest.clone());
     }
     if let Some(r) = roots {
         if options.working_precision_bits < r.dataset.precision_bits {
             bail!("working precision below retained root precision");
         }
-        if !xc_cache::manifest_depends_on(&r.secular_manifest, &s.manifest)? {
+        if !super::source_admission::secular_matches_state(
+            &r.secular_manifest,
+            &s.manifest,
+            cache.acceptance,
+        )? {
             bail!("roots belong to another state");
         }
         sources.extend([r.manifest.clone(), r.secular_manifest.clone()]);
@@ -2791,6 +2911,12 @@ fn capture_extended_prepared_with_transform_guard(
             (Some(certificate), admitted)
         }
         _ => (None, None),
+    };
+    let compact_digest = match (id, run_certificate) {
+        ("transform_enclosure", Some(SectorGapCertificateRef::Compact(proof))) => {
+            Some(proof.proof_digest()?)
+        }
+        _ => None,
     };
     let directional_source = if let ("root_transport", Some(_), Some(r)) = (id, m, roots) {
         let mut full = options.clone();
@@ -2905,7 +3031,7 @@ fn capture_extended_prepared_with_transform_guard(
     // manifest, the adopting layer) that differ between workstations for the
     // same state; its semantic key is already its parameters digest.
     let request = {
-        let mut request = json!({"semantics":if id == "transform_enclosure" { "extended-retained-diagnostics-v5-minus-fourier-source-error-hull" } else if matches!(id,"band_reconstruction"|"tail_operator"|"weighted_tail") { "extended-retained-diagnostics-v4" } else if id == "resolution_budget" { "extended-retained-diagnostics-v3" } else { "extended-retained-diagnostics-v2" },"expected_rows":if matches!(id,"transform_enclosure"|"operator_cluster"|"finite_section_transfer"|"configuration_comparison"|"weighted_tail"|"band_reconstruction"|"tail_operator") { None } else { Some(estimated_rows) },"diagnostic":id,"options":identity_options,"external_input_digest":input_digest,"state_identity":if id=="capture_preflight" {None} else {Some(xc_cache::numerical_source_identity(&s.manifest, "state", "stored-weil-state-v1"))}});
+        let mut request = json!({"semantics":if id == "transform_enclosure" { "extended-retained-diagnostics-v6-bound-source-allowance" } else if matches!(id,"band_reconstruction"|"tail_operator"|"weighted_tail") { "extended-retained-diagnostics-v4" } else if id == "resolution_budget" { "extended-retained-diagnostics-v3" } else { "extended-retained-diagnostics-v2" },"expected_rows":if matches!(id,"transform_enclosure"|"operator_cluster"|"finite_section_transfer"|"configuration_comparison"|"weighted_tail"|"band_reconstruction"|"tail_operator") { None } else { Some(estimated_rows) },"diagnostic":id,"options":identity_options,"external_input_digest":input_digest,"state_identity":if id=="capture_preflight" {None} else {Some(xc_cache::numerical_source_identity(&s.manifest, "state", "stored-weil-state-v1"))}});
         if id == "capture_preflight" {
             request["preflight_inventory"] = json!({"lambda_squared":s.cutoff,"n_modes":s.modes,
                 "source_precision_bits":s.precision,"coefficient_count":s.coefficients.len(),
@@ -2923,10 +3049,10 @@ fn capture_extended_prepared_with_transform_guard(
                 json!("all_required_recurrence_steps_including_failed_v2");
         }
         request["source_unit_arithmetic"] = json!("binary_scaled_hypot_checked_range_v2");
-        request["resource_admission"] = json!("budget_limited_results_not_retained_v2");
+        request["resource_admission"] = json!("execution_budget_refusal_v3");
         if id == "operator_cluster" {
             // Only this group's identity changes with the complement solve.
-            request["complement_solve"] = json!("midpoint_preconditioned_verified_solve_v1");
+            request["complement_solve"] = json!("midpoint_preconditioned_verified_solve_v2");
             request["complement_guard_bits"] =
                 json!(super::convergence_capture::cluster_guard_bits());
         }
@@ -2943,7 +3069,10 @@ fn capture_extended_prepared_with_transform_guard(
         if id == "directional_response" {
             request["directional_arithmetic"] =
                 json!("stored_points_projected_resolvent_displacement_checked_v2");
-            request["maximum_directional_guard_bits"] = json!(4096);
+            request["maximum_directional_guard_bits"] =
+                json!(directional_math::guards(options.working_precision_bits)
+                    .next_back()
+                    .unwrap());
             request["directional_output"] = json!("midpoints_with_outward_decimal_enclosures_v1");
             request["root_point_precision"] = json!("declared_payload_precision_v1");
         }
@@ -3073,7 +3202,7 @@ fn capture_extended_prepared_with_transform_guard(
             request["complex_point_construction"] =
                 json!("original_probes_exact_affine_contour_minus_fourier_v2");
             request["complex_output"] = json!("midpoints_with_outward_decimal_enclosures_v1");
-            request["maximum_complex_guard_bits"] = json!(4096);
+            request["maximum_complex_guard_bits"] = json!(maximum_transform_guard);
             request["complex_root_point_precision"] = json!("declared_payload_precision_v1");
         }
         if id == "operator_cluster" {
@@ -3109,7 +3238,8 @@ fn capture_extended_prepared_with_transform_guard(
             sector_certificate.filter(|_| id != "capture_preflight"),
             run_certificate,
         ) {
-            request["run_sector_certificate"] = json!(manifest.content_digest);
+            request["run_sector_certificate"] =
+                json!(compact_digest.as_ref().unwrap_or(&manifest.content_digest));
             if matches!(run_certificate, Some(SectorGapCertificateRef::Compact(_))) {
                 request["run_sector_certificate_representation"] =
                     json!("compact_analytic_replay_v1");
@@ -3159,6 +3289,7 @@ fn capture_extended_prepared_with_transform_guard(
             run_certificate,
             directional_source.as_ref(),
             budget_exceeded,
+            maximum_transform_guard,
         )
     };
     let validate = |r: &ExtendedAnalysis| -> Result<()> {
@@ -3386,7 +3517,7 @@ fn capture_extended_prepared_with_transform_guard(
                         .ok_or_else(|| anyhow::anyhow!("missing complex arithmetic precision"))?,
                     p,
                 )?;
-                if used < p + 64 || used > p + 4096 || !used.is_integer() {
+                if !transform_precision_admitted(&used, p, maximum_transform_guard)? {
                     bail!("invalid complex arithmetic precision");
                 }
                 for (name, value) in values {
@@ -3775,7 +3906,7 @@ fn capture_extended_prepared_with_transform_guard(
                     })?,
                     p,
                 )?;
-                if used < p + 64 || used > p + 4096 || !used.is_integer() {
+                if !transform_precision_admitted(&used, p, maximum_transform_guard)? {
                     bail!("invalid comparison/observation precision");
                 }
                 for (name, value) in values {
@@ -3897,7 +4028,7 @@ fn capture_extended_prepared_with_transform_guard(
         if id == "resolution_budget"
             && !["missing_input", "unresolved"].contains(&r.outcome.as_str())
         {
-            validate_resolution_report(r, options.working_precision_bits)?;
+            validate_resolution_report(r, options.working_precision_bits, maximum_transform_guard)?;
         }
         if id == "directional_response" {
             for row in &r.rows {
@@ -3930,7 +4061,7 @@ fn capture_extended_prepared_with_transform_guard(
                     }
                 }
                 let used = scalar(&row.values["arithmetic_precision_bits"], p)?;
-                if used < p + 64 || used > p + 4096 || !used.is_integer() {
+                if !directional_math::guards(p).any(|guard| used == p + guard) {
                     bail!("invalid directional arithmetic precision");
                 }
                 for (name, value) in &row.values {
@@ -4143,8 +4274,14 @@ fn capture_extended_prepared_with_transform_guard(
         xc_core::validate_secret_free(r, "extended research report")?;
         Ok(())
     };
-    let numerical_inputs =
-        (id == "capture_preflight").then_some(&[] as &[xc_cache::NumericalInputIdentity]);
+    let proof_inputs = compact_digest
+        .as_ref()
+        .map(|digest| super::retained_evidence::compact_certificate_inputs(&sources, digest));
+    let numerical_inputs = if id == "capture_preflight" {
+        Some(&[][..])
+    } else {
+        proof_inputs.as_deref()
+    };
     let first = super::retained_evidence::managed_with_input_identities(
         kind,
         request.clone(),
@@ -4153,12 +4290,29 @@ fn capture_extended_prepared_with_transform_guard(
         &BTreeMap::new(),
         numerical_inputs,
         || {
-            let data = compute().inspect_err(|error| {
-                if error.is::<transform::GuardExhausted>() {
-                    exhausted.set(true);
-                }
-            })?;
+            let mut data = compute()
+                .or_else(|error| {
+                    if error
+                        .downcast_ref::<xc_core::ConfigError>()
+                        .is_some_and(|error| {
+                            error.to_string().contains("run memory budget exceeded")
+                        })
+                    {
+                        Ok(unresolved(
+                            report(id, s, options),
+                            "working-byte budget exceeded",
+                        ))
+                    } else {
+                        Err(error)
+                    }
+                })
+                .inspect_err(|error| {
+                    if error.is::<transform::GuardExhausted>() {
+                        exhausted.set(true);
+                    }
+                })?;
             if budget_exceeded || execution_budget_limited(&data) {
+                data.execution_budget_limited = true;
                 *budget_limited.borrow_mut() = Some(data);
                 bail!("diagnostic limited by an execution budget; result is not retained");
             }
@@ -4219,6 +4373,24 @@ fn capture_extended_prepared_with_transform_guard(
 mod cluster_precision_contract {
     use super::*;
     #[test]
+    fn transform_admission_tracks_the_selected_ladder() {
+        let p = 6708;
+        let used = |guard: u32| Float::with_val(64, p + guard);
+        for guard in [64, 4096, 8192] {
+            assert!(transform_precision_admitted(&used(guard), p, 8192).unwrap());
+        }
+        assert!(!transform_precision_admitted(&used(8192), p, 4096).unwrap());
+        for guard in [0, 32, 96, 5000, 16384] {
+            assert!(!transform_precision_admitted(&used(guard), p, 8192).unwrap());
+        }
+        assert!(transform_precision_admitted(&used(64), p, 5000).is_err());
+        assert_eq!(
+            diagnostic_guard_limit("configuration_comparison", p).unwrap(),
+            4096
+        );
+    }
+
+    #[test]
     fn cluster_admission_follows_the_producer_guard_ladder() {
         let p = 3450;
         let at = |bits: i64| Float::with_val(64, bits);
@@ -4273,7 +4445,11 @@ mod exhaustive_resumed_contract {
     }
 }
 
-fn validate_resolution_report(r: &ExtendedAnalysis, p: u32) -> Result<()> {
+fn validate_resolution_report(
+    r: &ExtendedAnalysis,
+    p: u32,
+    maximum_transform_guard: u32,
+) -> Result<()> {
     let check = |values: &BTreeMap<String, String>, skip: &[&str]| -> Result<()> {
         for (name, value) in values {
             if skip.contains(&name.as_str()) || name.ends_with("_lower") || name.ends_with("_upper")
@@ -4317,7 +4493,7 @@ fn validate_resolution_report(r: &ExtendedAnalysis, p: u32) -> Result<()> {
                 }
             }
             let used = scalar(&row.values["arithmetic_precision_bits"], p)?;
-            if used < p + 64 || used > p + 4096 || !used.is_integer() {
+            if !transform_precision_admitted(&used, p, maximum_transform_guard)? {
                 bail!("invalid resolution arithmetic precision");
             }
             check(&row.values, &["arithmetic_precision_bits"])?;
@@ -4373,6 +4549,7 @@ mod exhaustive_resumed_resolution_validation_contract {
     #[test]
     fn exhaustive_resumed_resolution_missing_prefix_returns_error() {
         let report = ExtendedAnalysis {
+            execution_budget_limited: false,
             diagnostic: "resolution_budget".into(),
             outcome: "point_measurement".into(),
             reason: None,
@@ -4385,7 +4562,7 @@ mod exhaustive_resumed_resolution_validation_contract {
             values: BTreeMap::new(),
             rows: vec![],
         };
-        let result = std::panic::catch_unwind(|| validate_resolution_report(&report, 128));
+        let result = std::panic::catch_unwind(|| validate_resolution_report(&report, 128, 4096));
         assert!(
             matches!(result, Ok(Err(_))),
             "missing prefix must fail without panicking"

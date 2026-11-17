@@ -107,6 +107,18 @@ class ReleaseAssets(unittest.TestCase):
    git('add','.');git('commit','-m','invalid script fixture')
    with self.assertRaisesRegex(ValueError,'script contains CR'):assets.repository_bytes(root)
 class ExhaustiveSchemaContracts(unittest.TestCase):
+ def test_transform_enclosure_requires_current_value_revision(self):
+  import generate_research_schemas as schemas
+  from jsonschema import Draft202012Validator
+  kind='ccm_transform_enclosure'
+  with tempfile.TemporaryDirectory() as directory:
+   schemas.generate(Path(directory))
+   schema=json.loads((Path(directory)/schemas.filename(kind,2)).read_text())
+  validator=Draft202012Validator(schema['properties']['semantics'])
+  self.assertTrue(validator.is_valid(kind+'/value-v2'))
+  for other in ('value-v1','value-v3'):
+   self.assertFalse(validator.is_valid(f'{kind}/{other}'))
+
  def test_numerical_record_schema_keeps_data_gates_and_rejects_producer_wrappers(self):
   import copy,generate_research_schemas as schemas
   from jsonschema import Draft202012Validator

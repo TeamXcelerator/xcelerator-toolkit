@@ -36,8 +36,9 @@ fn measure(
     error: Option<&Float>,
     requested: u32,
     origin: bool,
+    maximum_guard: u32,
 ) -> Result<Option<Measurement>> {
-    for guard in [64, 128, 256, 512, 1024, 2048, 4096] {
+    for guard in transform_math::guards(maximum_guard)? {
         let Some(m) = transform_math::measure_at_root(s, t, requested, guard)? else {
             continue;
         };
@@ -152,11 +153,19 @@ pub(super) fn analyze(
     roots: Option<&RetainedRoots>,
     o: &ExtensionOptions,
     input: Option<&ExternalResearchInputs>,
+    maximum_guard: u32,
 ) -> Result<ExtendedAnalysis> {
     let mut out = report("observable_budget", s, o);
     let p = o.working_precision_bits;
-    let scratch = (8 * s.coefficients.len() as u64 + 256) * (u64::from(p + 4096).div_ceil(8) + 64);
-    if o.maximum_working_bytes.is_some_and(|limit| scratch > limit) {
+    let scratch =
+        (8 * s.coefficients.len() as u64 + 256) * (u64::from(p + maximum_guard).div_ceil(8) + 64);
+    if o.maximum_working_bytes.is_some_and(|limit| {
+        crate::ccm::capture_runtime::reject_projection(
+            "observation_math",
+            u128::from(scratch),
+            u128::from(limit),
+        )
+    }) {
         return Ok(unresolved(
             out,
             "observation maximum-guard scratch exceeds explicit working-byte budget",
@@ -170,10 +179,20 @@ pub(super) fn analyze(
             crate::ccm::retained_evidence::finite_math::decimal_upper(&u.unit_state_l2_error, p)
         })
         .transpose()?;
-    let Some(origin) = measure(s, &Float::with_val(p, 0), error.as_ref(), p, true)? else {
+    let Some(origin) = measure(
+        s,
+        &Float::with_val(p, 0),
+        error.as_ref(),
+        p,
+        true,
+        maximum_guard,
+    )?
+    else {
         return Ok(unresolved(
             out,
-            "origin/error transport arithmetic unresolved within 4096 guard bits",
+            &format!(
+                "origin/error transport arithmetic unresolved within {maximum_guard} guard bits"
+            ),
         ));
     };
     save(&mut out.values, origin, p)?;
@@ -182,7 +201,7 @@ pub(super) fn analyze(
             let mut rr = row(point.ordinal, "retained_window_ordinal");
             if let Some(t) = &point.value {
                 let t = scalar(t, roots.dataset.precision_bits)?;
-                if let Some(measured) = measure(s, &t, error.as_ref(), p, false)? {
+                if let Some(measured) = measure(s, &t, error.as_ref(), p, false, maximum_guard)? {
                     save(&mut rr.values, measured, p)?;
                     if error.is_none() {
                         rr.outcome = "channels_resolved_budget_unassessed".into();
@@ -192,9 +211,9 @@ pub(super) fn analyze(
                     }
                 } else {
                     rr.outcome = "cancellation_limited".into();
-                    rr.notes.push(
-                        "observation/error arithmetic unresolved within 4096 guard bits".into(),
-                    );
+                    rr.notes.push(format!(
+                        "observation/error arithmetic unresolved within {maximum_guard} guard bits"
+                    ));
                 }
             } else {
                 rr.outcome = "missing_input".into();

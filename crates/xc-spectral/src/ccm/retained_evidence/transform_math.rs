@@ -35,7 +35,7 @@ pub(in crate::ccm) fn configured_maximum_guard_bits(requested: u32) -> Result<u3
     }
 }
 
-fn guards(maximum: u32) -> Result<impl Iterator<Item = u32>> {
+pub(in crate::ccm) fn guards(maximum: u32) -> Result<impl Iterator<Item = u32>> {
     if !maximum.is_power_of_two()
         || !(LEGACY_MAXIMUM_GUARD_BITS..=MAXIMUM_CONFIGURED_GUARD_BITS).contains(&maximum)
     {
@@ -51,7 +51,7 @@ fn reserve_attempt(bytes: u128) -> Result<Option<xc_core::MemoryReservation>> {
     // workspace. Waiting here could deadlock that parent's join. Admission is
     // therefore immediate; a budget refusal must not advance the guard ladder.
     xc_core::RunResources::current()
-        .map(|resources| resources.try_reserve_working(bytes))
+        .map(|resources| resources.try_reserve_estimated_working(bytes))
         .transpose()
         .map_err(Into::into)
 }
@@ -148,9 +148,6 @@ fn curvature_from_log(l: &I) -> Result<I> {
         bail!("finite curvature exceeds supported exponent range");
     }
     Ok(value)
-}
-pub(in crate::ccm) fn curvature(cutoff: &str, requested: u32) -> Result<Option<I>> {
-    curvature_with_guard_limit(cutoff, requested, LEGACY_MAXIMUM_GUARD_BITS)
 }
 pub(in crate::ccm) fn curvature_with_guard_limit(
     cutoff: &str,
@@ -283,7 +280,8 @@ pub(in crate::ccm) fn measure_at(
     guard: u32,
 ) -> Result<Option<Measurement>> {
     precision(requested)?;
-    if ![64, 128, 256, 512, 1024, 2048, 4096].contains(&guard)
+    if !guard.is_power_of_two()
+        || !(64..=MAXIMUM_CONFIGURED_GUARD_BITS).contains(&guard)
         || requested < state.precision.max(t.prec())
         || !t.is_finite()
     {
@@ -291,6 +289,7 @@ pub(in crate::ccm) fn measure_at(
     }
     calculate(state, t, requested, requested + guard)
 }
+#[cfg(test)]
 pub(in crate::ccm) fn measure(
     state: &RetainedState,
     t: &Float,
@@ -341,6 +340,7 @@ pub(in crate::ccm) fn measure_at_root(
         }),
     )
 }
+#[cfg(test)]
 pub(in crate::ccm) fn measure_root(
     state: &RetainedState,
     t: &Float,

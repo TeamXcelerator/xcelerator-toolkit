@@ -5,6 +5,7 @@
 mod u_flow;
 
 use super::*;
+use crate::ccm::capture_runtime::{PinnedInput, PinnedStage};
 use crate::ccm::retained_evidence::finite_math::{scale, scale_float};
 use rug::{float::Round, Rational};
 use xc_numerics::mpfr_interval::MpfrInterval as I;
@@ -338,7 +339,7 @@ fn action_checkpoint_identity(
     semantic: &SemanticKeyEnvelope,
 ) -> serde_json::Value {
     serde_json::json!({
-        "semantics": "ccm-private-u-flow-actions-v2",
+        "semantics": "ccm-private-u-flow-actions-v3",
         "request": semantic,
         "lambda_squared": lambda_squared_cache_identity(params),
         "modes": params.n_modes,
@@ -370,11 +371,17 @@ pub(super) fn evaluate_checkpointed(
 ) -> Result<UFlowVelocityActions> {
     // Higher assurance, refresh, disabled, and independent verification never
     // consume or write execution checkpoints. They exercise the original path.
+    let mut pinned = None;
     let store = if action_checkpoint_allowed(mode, assurance) {
-        match crate::ccm::capture_runtime::Checkpoints::new(&action_checkpoint_identity(
-            params, cfg, l, vector, semantic,
-        )) {
-            Ok(store) => Some(store),
+        let identity = action_checkpoint_identity(params, cfg, l, vector, semantic);
+        match crate::ccm::capture_runtime::Checkpoints::new(&identity) {
+            Ok(store) => {
+                pinned = store.pinned(&identity, PinnedStage::Integrals)?;
+                Some(store)
+            }
+            Err(error) if std::env::var_os("XC_RESEARCH_RESUME_SHA256").is_some() => {
+                return Err(error);
+            }
             Err(error) => {
                 xc_core::progress_message!("u-flow action checkpoint unavailable: {error}");
                 None
@@ -383,7 +390,15 @@ pub(super) fn evaluate_checkpointed(
     } else {
         None
     };
-    evaluate_with_checkpoint(params, cfg, l, vector, true, store.as_ref())
+    evaluate_with_pinned(
+        params,
+        cfg,
+        l,
+        vector,
+        true,
+        store.as_ref(),
+        pinned.as_ref(),
+    )
 }
 
 #[derive(Serialize, Deserialize)]
@@ -494,7 +509,7 @@ fn load_action_checkpoint(
     };
     match store
         .limited_bytes(cap)
-        .load::<ActionCheckpoint>("u-flow-velocity-actions")
+        .load_completion::<ActionCheckpoint>("u-flow-velocity-actions")
     {
         Ok(Some(saved)) => match saved.decode(count, p) {
             Ok(mut actions) => {
@@ -542,7 +557,7 @@ fn save_action_checkpoint(
         },
         None => None,
     };
-    if let Err(error) = store.limited_bytes(cap).save(
+    if let Err(error) = store.limited_bytes(cap).save_completion(
         "u-flow-velocity-actions",
         &ActionCheckpoint::encode(actions, p),
     ) {
@@ -570,6 +585,18 @@ fn evaluate_with_checkpoint(
     vector: &[Float],
     reuse: bool,
     checkpoint: Option<&crate::ccm::capture_runtime::Checkpoints>,
+) -> Result<UFlowVelocityActions> {
+    evaluate_with_pinned(params, cfg, l, vector, reuse, checkpoint, None)
+}
+
+fn evaluate_with_pinned(
+    params: &CcmParams,
+    cfg: &HighPrecConfig,
+    l: &Float,
+    vector: &[Float],
+    reuse: bool,
+    checkpoint: Option<&crate::ccm::capture_runtime::Checkpoints>,
+    pinned: Option<&PinnedInput>,
 ) -> Result<UFlowVelocityActions> {
     let event_batch = if reuse {
         prime_response_kernel::validate_batch_configuration()?;
@@ -617,6 +644,7 @@ fn evaluate_with_checkpoint(
                         vector,
                         reuse,
                         checkpoint,
+                        pinned,
                         event_batch,
                         Some(&admission),
                     )
@@ -629,7 +657,17 @@ fn evaluate_with_checkpoint(
         }
         return Ok(actions);
     }
-    evaluate_on_pool(params, cfg, l, vector, reuse, checkpoint, event_batch, None)
+    evaluate_on_pool(
+        params,
+        cfg,
+        l,
+        vector,
+        reuse,
+        checkpoint,
+        pinned,
+        event_batch,
+        None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -640,6 +678,7 @@ fn evaluate_on_pool(
     vector: &[Float],
     reuse: bool,
     checkpoint: Option<&crate::ccm::capture_runtime::Checkpoints>,
+    pinned: Option<&PinnedInput>,
     event_batch: usize,
     admission: Option<&admission::Admission>,
 ) -> Result<UFlowVelocityActions> {
@@ -667,7 +706,7 @@ fn evaluate_on_pool(
         * (u128::from(base + 4096).div_ceil(8) + 96)
         * 16;
     let budget = super::source_working_budget()?;
-    if bytes + scratch > budget {
+    if crate::ccm::capture_runtime::reject_projection("u-flow", bytes + scratch, budget) {
         bail!("u-flow exceeds the declared workspace budget");
     }
     // Refuse an inadmissible exact source before resolving potentially expensive
@@ -697,47 +736,70 @@ fn evaluate_on_pool(
             return Ok(actions);
         }
     }
-    #[cfg(test)]
-    GL_PRECOMPUTE_CALLS.with(|calls| calls.set(calls.get() + 1));
-    let gl_reservation = admission
-        .map(|admission| {
-            xc_core::RunResources::current()
-                .expect("admitted phase retains its parent ledger")
-                .try_reserve_working(admission.gl_bytes)
-        })
-        .transpose()?;
-    let tables = {
-        let plan = xc_numerics::hp_runtime::plan_gl_precompute(&unique, p);
-        let phase = partial::Phase::new(format!(
-            "u-flow quadrature tables ({} unique, {}..{} points, {p} bits, {})",
-            unique.len(),
-            unique.first().copied().unwrap_or(0),
-            unique.last().copied().unwrap_or(0),
-            plan.label(),
-        ));
-        let tables = xc_numerics::hp_runtime::map_gl_precompute_planned(
-            &unique,
-            plan,
-            |points, schedule| {
-                xc_numerics::quadrature::try_gauss_legendre_nodes_scheduled(
-                    points,
-                    p,
-                    cfg.cache_mode,
-                    schedule,
-                )
-                .map(|table| (points, table))
-            },
-        )
-        .into_iter()
-        .collect::<std::result::Result<std::collections::HashMap<usize, Table>, _>>()?;
-        phase.finish();
-        tables
+    // Only a complete, explicitly pinned first guard can defer table
+    // generation. Escalation always constructs the normal rules and binding.
+    let mut imported = match (pinned, checkpoint) {
+        (Some(source), Some(store)) => Some(partial::Partial::from_pinned(
+            store,
+            source,
+            base + 64,
+            n + 1,
+            event_batch,
+            budget,
+        )?),
+        _ => None,
     };
-    drop(gl_reservation);
-    let partial_phase = partial::Phase::new("u-flow partial checkpoint source binding");
-    let partial_checkpoint =
-        partial::Partial::new(checkpoint, &orders, &tables, event_batch, budget);
-    partial_phase.finish();
+    let prepare_tables = || -> Result<_> {
+        #[cfg(test)]
+        GL_PRECOMPUTE_CALLS.with(|calls| calls.set(calls.get() + 1));
+        let gl_reservation = admission
+            .map(|admission| {
+                xc_core::RunResources::current()
+                    .expect("admitted phase retains its parent ledger")
+                    .try_reserve_estimated_working(admission.gl_bytes)
+            })
+            .transpose()?;
+        let tables = {
+            let plan = xc_numerics::hp_runtime::plan_gl_precompute(&unique, p);
+            let phase = partial::Phase::new(format!(
+                "u-flow quadrature tables ({} unique, {}..{} points, {p} bits, {})",
+                unique.len(),
+                unique.first().copied().unwrap_or(0),
+                unique.last().copied().unwrap_or(0),
+                plan.label(),
+            ));
+            let tables = xc_numerics::hp_runtime::map_gl_precompute_planned(
+                &unique,
+                plan,
+                |points, schedule| {
+                    // A standalone table has no verified content binding to this response.
+                    xc_numerics::quadrature::try_gauss_legendre_nodes_scheduled_with_generator(
+                        points,
+                        p,
+                        xc_numerics::quadrature::CacheMode::Off,
+                        schedule,
+                        cfg.archimedean_gl_generator,
+                    )
+                    .map(|table| (points, table))
+                },
+            )
+            .into_iter()
+            .collect::<std::result::Result<std::collections::HashMap<usize, Table>, _>>()?;
+            phase.finish();
+            tables
+        };
+        drop(gl_reservation);
+        let partial_phase = partial::Phase::new("u-flow partial checkpoint source binding");
+        let partial_checkpoint =
+            partial::Partial::new(checkpoint, &orders, &tables, event_batch, budget);
+        partial_phase.finish();
+        Ok((tables, partial_checkpoint))
+    };
+    let mut prepared = if imported.is_none() {
+        Some(prepare_tables()?)
+    } else {
+        None
+    };
     let events = super::super::try_prime_powers_up_to(params.lambda_sq_int())?;
     // Exact preparation is independent of the guard precision and prime event.
     // Keep the previous path if the extra preparation cannot be admitted.
@@ -766,35 +828,46 @@ fn evaluate_on_pool(
             "u-flow integrals (guard={guard}, work={work} bits, {} modes)",
             n + 1,
         ));
-        let shared = shared_order.and_then(|order| {
-            let required = shared_rule_bytes(order, work);
-            if required > (64u128 << 20)
-                || required
-                    > budget.saturating_sub(bytes + scratch + coefficient_source.storage_bytes())
-            {
-                return None;
+        let (integrals, partial_checkpoint) = if let Some((values, source)) = imported.take() {
+            (values, Some(source))
+        } else {
+            if prepared.is_none() {
+                prepared = Some(prepare_tables()?);
             }
-            let (nodes, weights) = &tables[&order];
-            // A preparation error follows the original mode/node path so its
-            // existing failure order is preserved rather than reordered.
-            prepare_shared_rule(&length, nodes, weights, work).ok()
-        });
-        let integrals = partial::integrals(
-            partial_checkpoint.as_ref(),
-            work,
-            n + 1,
-            IntegralScratch::default,
-            |scratch, mode| {
-                let (nodes, weights) = &tables[&orders[mode]];
-                if shared_order == Some(orders[mode]) {
-                    if let Some(rule) = &shared {
-                        return integral_shared_with_scratch(mode, nodes, rule, work, scratch);
-                    }
+            let (tables, normal) = prepared.as_mut().expect("prepared quadrature");
+            let partial_checkpoint = normal.take();
+            let shared = shared_order.and_then(|order| {
+                let required = shared_rule_bytes(order, work);
+                if required > (64u128 << 20)
+                    || required
+                        > budget
+                            .saturating_sub(bytes + scratch + coefficient_source.storage_bytes())
+                {
+                    return None;
                 }
-                integral_with_scratch(mode, &length, nodes, weights, work, scratch)
-            },
-        )?;
-        drop(shared);
+                let (nodes, weights) = &tables[&order];
+                // A preparation error follows the original mode/node path so its
+                // existing failure order is preserved rather than reordered.
+                prepare_shared_rule(&length, nodes, weights, work).ok()
+            });
+            let integrals = partial::integrals(
+                partial_checkpoint.as_ref(),
+                work,
+                n + 1,
+                IntegralScratch::default,
+                |scratch, mode| {
+                    let (nodes, weights) = &tables[&orders[mode]];
+                    if shared_order == Some(orders[mode]) {
+                        if let Some(rule) = &shared {
+                            return integral_shared_with_scratch(mode, nodes, rule, work, scratch);
+                        }
+                    }
+                    integral_with_scratch(mode, &length, nodes, weights, work, scratch)
+                },
+            )?;
+            drop(shared);
+            (integrals, partial_checkpoint)
+        };
         integral_stage.finish();
         let assembly_stage = partial::Phase::new(format!(
             "u-flow pole and archimedean actions (guard={guard}, work={work} bits)"
@@ -861,7 +934,15 @@ fn evaluate_on_pool(
                             + exact.workspace_bytes
                             + coefficient_source.storage_bytes(),
                     ),
-                )?
+                )
+                .with_context(|| {
+                    format!(
+                        "u-flow prime events {}..{} of {} at {work} bits",
+                        next_event,
+                        next_event + batch.len(),
+                        events.len()
+                    )
+                })?
             } else {
                 None
             };
@@ -900,6 +981,9 @@ fn evaluate_on_pool(
                 checkpoint.save_prime(work, next_event, &primes)?;
             }
             batch_stage.finish();
+        }
+        if let Some((_, normal)) = prepared.as_mut() {
+            *normal = partial_checkpoint;
         }
         prime_stage.finish();
         let mut pole_out = Vec::with_capacity(vector.len());
@@ -1030,7 +1114,14 @@ mod tests {
                 evaluate_with_checkpoint(&params, &cfg, &l, &vector, true, Some(&store)).unwrap();
             assert_eq!(channel_bits(&warm), expected);
             drop(warm);
-            // The existing checkpoint reader authenticates the sealed payload.
+            let new_handle =
+                crate::ccm::capture_runtime::Checkpoints::local(&identity, directory.to_path_buf())
+                    .unwrap();
+            assert!(
+                load_action_checkpoint(&new_handle, vector.len(), cfg.precision_bits, 1 << 30)
+                    .is_none()
+            );
+            // A fresh handle cannot treat the on-disk seal as independent evidence.
             let key_dir = std::fs::read_dir(&directory)
                 .unwrap()
                 .next()
@@ -1055,6 +1146,124 @@ mod tests {
             drop(occupied);
             assert_eq!(resources.usage().working_bytes, 0);
         });
+    }
+
+    #[test]
+    fn pinned_integrals_skip_tables_only_on_exact_policy_and_coverage() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        pool.install(check_pinned_integrals);
+    }
+
+    fn check_pinned_integrals() {
+        let resources = xc_core::RunResources::new(1 << 30).unwrap();
+        let _scope = resources.enter();
+        let (params, cfg, l, vector, semantic) = checkpoint_fixture();
+        let reference = evaluate_with_reuse(&params, &cfg, &l, &vector, false).unwrap();
+        let directory = xc_core::test_support::TestDir::new("u-flow-pinned-restart");
+        let request = action_checkpoint_identity(&params, &cfg, &l, &vector, &semantic);
+        let store =
+            crate::ccm::capture_runtime::Checkpoints::local(&request, directory.to_path_buf())
+                .unwrap();
+        partial::STOP_AFTER_PRIME.with(|value| value.set(1));
+        let interrupted = evaluate_with_checkpoint(&params, &cfg, &l, &vector, true, Some(&store));
+        partial::STOP_AFTER_PRIME.with(|value| value.set(0));
+        assert!(format!("{:#}", interrupted.err().unwrap()).contains("injected interruption"));
+        let folder = std::fs::read_dir(&directory)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let mut blocks = std::collections::BTreeMap::new();
+        let mut work = 0;
+        for item in std::fs::read_dir(&folder).unwrap() {
+            let path = item.unwrap().path();
+            if path.extension().is_some() {
+                continue;
+            }
+            let raw = std::fs::read(&path).unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+            // Prime and integral intervals differ in row count.
+            let start = v["start"].as_u64().unwrap() as usize;
+            let next = v["next"].as_u64().unwrap() as usize;
+            if v["endpoints"][0].as_str().unwrap().lines().count() != (next - start) * 3 {
+                continue;
+            }
+            work = v["work"].as_u64().unwrap() as u32;
+            blocks.insert(
+                start,
+                serde_json::json!({
+                    "file": path.file_name().unwrap().to_str().unwrap(),
+                    "payload": ContentDigest::sha256(&raw)
+                }),
+            );
+        }
+        let count = params.n_modes + 1;
+        let batch =
+            event_batch_size(std::env::var("XC_RESPONSE_EVENT_BATCH").ok().as_deref()).unwrap();
+        let mut inventory = serde_json::json!({
+            "schema": 1,
+            "producer": env!("XC_CHECKPOINT_BUILD_ID"),
+            "consumer": env!("XC_CHECKPOINT_BUILD_ID"),
+            "integrals": {
+                "identity": folder.file_name().unwrap().to_str().unwrap(),
+                "blocks": blocks.into_values().collect::<Vec<_>>(),
+                "policy": {
+                    "semantics": "uflow-partial-directed-v1",
+                    "work": work,
+                    "count": count,
+                    "event_batch": batch,
+                    "policies": super::super::response_checkpoints::backend_policy().unwrap()
+                }
+            }
+        });
+        let admit = |v: &serde_json::Value| {
+            let bytes = serde_json::to_vec(v).unwrap();
+            store
+                .admit_pinned(
+                    &request,
+                    PinnedStage::Integrals,
+                    ContentDigest::sha256(&bytes),
+                    &bytes,
+                )
+                .unwrap()
+                .unwrap()
+        };
+        let pinned = admit(&inventory);
+        assert!(
+            partial::Partial::from_pinned(&store, &pinned, work, count, batch + 1, 1 << 30)
+                .is_err()
+        );
+        inventory["integrals"]["blocks"][0]["payload"] =
+            serde_json::json!(ContentDigest::sha256(b"changed"));
+        assert!(partial::Partial::from_pinned(
+            &store,
+            &admit(&inventory),
+            work,
+            count,
+            batch,
+            1 << 30
+        )
+        .is_err());
+        let before = GL_PRECOMPUTE_CALLS.with(std::cell::Cell::get);
+        let resumed = evaluate_with_pinned(
+            &params,
+            &cfg,
+            &l,
+            &vector,
+            true,
+            Some(&store),
+            Some(&pinned),
+        )
+        .unwrap();
+        assert_eq!(GL_PRECOMPUTE_CALLS.with(std::cell::Cell::get), before);
+        assert_eq!(
+            serde_json::to_vec(&ActionCheckpoint::encode(&reference, cfg.precision_bits)).unwrap(),
+            serde_json::to_vec(&ActionCheckpoint::encode(&resumed, cfg.precision_bits)).unwrap()
+        );
     }
 
     #[test]
@@ -1148,6 +1357,7 @@ mod tests {
                 &vector,
                 true,
                 Some(&fresh_store),
+                None,
                 batch,
                 None,
             )
@@ -1174,6 +1384,7 @@ mod tests {
                 &vector,
                 true,
                 Some(&store),
+                None,
                 batch,
                 None,
             );
@@ -1194,6 +1405,7 @@ mod tests {
                 &vector,
                 true,
                 Some(&store),
+                None,
                 batch,
                 None,
             )
@@ -1524,7 +1736,8 @@ mod tests {
             let (expected, expected_payload) = {
                 let _scope = reference_resources.enter();
                 let reference =
-                    evaluate_on_pool(&params, &cfg, &l, &vector, true, None, 8, None).unwrap();
+                    evaluate_on_pool(&params, &cfg, &l, &vector, true, None, None, 8, None)
+                        .unwrap();
                 (
                     channel_bits(&reference),
                     serde_json::to_vec(&ActionCheckpoint::encode(&reference, cfg.precision_bits))
@@ -1544,6 +1757,37 @@ mod tests {
             .unwrap()
             .unwrap();
             assert!(one.peak_bytes < full.peak_bytes);
+            // If even one worker is projected to exceed the allowance, a
+            // supervised run can still try it. No change in output or identity.
+            {
+                let run = xc_core::RunResources::with_memory_policy(
+                    u64::try_from(one.peak_bytes - 1).unwrap(),
+                    4,
+                    true,
+                )
+                .unwrap();
+                let _scope = run.enter();
+                let messages = xc_core::MessageCapture::default();
+                let result = xc_core::with_message_capture(Some(messages.clone()), || {
+                    evaluate_with_reuse(&params, &cfg, &l, &vector, true)
+                })
+                .unwrap();
+                assert_eq!(channel_bits(&result), expected);
+                assert_eq!(
+                    serde_json::to_vec(&ActionCheckpoint::encode(&result, cfg.precision_bits))
+                        .unwrap(),
+                    expected_payload
+                );
+                assert!(messages
+                    .take()
+                    .iter()
+                    .any(|m| m.contains("u-flow single worker")));
+                drop(result);
+                assert_eq!(
+                    (run.usage().working_bytes, run.usage().retained_bytes),
+                    (0, 0)
+                );
+            }
             for (expected_workers, budget) in [
                 (1, one.peak_bytes),
                 (2, (one.peak_bytes + full.peak_bytes) / 2),

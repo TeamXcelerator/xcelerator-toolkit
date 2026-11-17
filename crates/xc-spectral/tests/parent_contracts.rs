@@ -60,7 +60,7 @@ fn main(){
   let line=line.unwrap();
   let id=field(&line,"request_id");let nonce=field(&line,"request_nonce");let operation=field(&line,"operation");let bits=field(&line,"precision_bits");
   println!("{{\"protocol_version\":2,\"request_id\":{id},\"request_nonce\":{nonce},\"operation\":{operation},\"precision_bits\":{bits},\"ready\":true,\"value\":\"0.5\"}}");
-  if operation=="\"initialize\"" && std::env::var_os("XC_TEST_PROVIDER_PREFETCH").is_some(){
+  if operation=="\"initialize\"" && line.contains("\"prefetch\":true"){
    println!("{{\"protocol_version\":2,\"request_id\":2,\"request_nonce\":{nonce},\"operation\":\"evaluate\",\"precision_bits\":{bits},\"value\":\"999\"}}");
   }
   io::stdout().flush().unwrap();
@@ -86,9 +86,7 @@ fn main(){
     );
     let digest = xc_cache::ContentDigest::sha256(&fs::read(&executable).unwrap()).0;
     let previous = std::env::var_os("XC_TARGET_PROVIDER_EXECUTABLE");
-    let previous_prefetch = std::env::var_os("XC_TEST_PROVIDER_PREFETCH");
     std::env::set_var("XC_TARGET_PROVIDER_EXECUTABLE", &executable);
-    std::env::remove_var("XC_TEST_PROVIDER_PREFETCH");
     let spec = TargetProfileSpec::from_json(&serde_json::to_vec(&serde_json::json!({
         "schema_version":3,"profile_id":"protocol-regression","external_profile":{
             "lambda_squared":"4","evaluation_precision_bits":256,"provider_sha256":digest,"input":{}
@@ -98,15 +96,19 @@ fn main(){
         let honest = TargetEvaluatorF64::from_spec(&spec).unwrap();
         assert_eq!(honest.try_value(1.25).unwrap(), 1.0);
     }
-    std::env::set_var("XC_TEST_PROVIDER_PREFETCH", "1");
+    // Make the behavior part of the provider input. A pure provider may
+    // otherwise reuse the honest normalization reply without an exchange.
+    let mut spec = spec;
+    spec.external_profile.as_mut().unwrap().input = serde_json::json!({"prefetch":true});
     let forged = TargetEvaluatorF64::from_spec(&spec);
     match previous {
         Some(value) => std::env::set_var("XC_TARGET_PROVIDER_EXECUTABLE", value),
         None => std::env::remove_var("XC_TARGET_PROVIDER_EXECUTABLE"),
     }
-    match previous_prefetch {
-        Some(value) => std::env::set_var("XC_TEST_PROVIDER_PREFETCH", value),
-        None => std::env::remove_var("XC_TEST_PROVIDER_PREFETCH"),
-    }
-    assert!(forged.is_err());
+    let error = forged.expect_err("prefetched reply was accepted");
+    let report = format!("{error:#}");
+    assert!(
+        report.contains("unsolicited response") || report.contains("request nonce mismatch"),
+        "{report}"
+    );
 }

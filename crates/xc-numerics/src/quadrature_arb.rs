@@ -108,7 +108,7 @@ pub(super) fn evaluate(
 ) -> Result<CertifiedTable, CacheError> {
     let bytes = domain(n, p)?;
     let _reservation = xc_core::RunResources::current()
-        .map(|r| r.try_reserve_working(bytes))
+        .map(|r| r.try_reserve_estimated_working(bytes))
         .transpose()
         .map_err(|e| error(e.to_string()))?;
     #[cfg(feature = "arb")]

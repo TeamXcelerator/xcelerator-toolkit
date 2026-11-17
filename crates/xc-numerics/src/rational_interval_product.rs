@@ -245,7 +245,7 @@ pub fn contract(
     }
     let reservation = resources
         .as_ref()
-        .map(|r| r.try_reserve_working(options.max_workspace_bytes))
+        .map(|r| r.try_reserve_estimated_working(options.max_workspace_bytes))
         .transpose()
         .map_err(|e| anyhow!(e).context(ContractionAdmission))?;
     let product_budget = options.max_workspace_bytes - retained as u64;

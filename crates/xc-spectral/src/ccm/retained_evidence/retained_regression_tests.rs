@@ -2,7 +2,7 @@ use super::*;
 fn state() -> RetainedState {
     capacity_state(192, &["1", "-4", "2"])
 }
-fn capacity_state(p: u32, coefficients: &[&str]) -> RetainedState {
+pub(in crate::ccm) fn capacity_state(p: u32, coefficients: &[&str]) -> RetainedState {
     let bytes=serde_json::to_vec(&json!({"schema_version":3,"lambda_squared":"10","n_modes":1,"precision_bits":p,"force_even":false,"eigenvalue":"1","eigenvector":coefficients})).unwrap();
     let digest = ContentDigest::sha256(&bytes);
     let manifest = ArtifactManifest {

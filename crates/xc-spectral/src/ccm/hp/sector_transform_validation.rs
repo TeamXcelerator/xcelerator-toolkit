@@ -315,7 +315,8 @@ fn check(
                 let error = abs(&dot.sub(&I::from_i64(i64::from(j == k), work)))?;
                 row_bound = Float::with_val_round(work, &row_bound + error.upper(), Round::Up).0;
                 if !row_bound.is_finite() || row_bound > epsilon {
-                    bail!("full basis Gram row {j} exceeds requested-precision tolerance");
+                    bail!("full basis Gram row {j} exceeds requested-precision tolerance at column {k} (partial row upper {}, tolerance {}, precision {p} bits)",
+                        row_bound.to_string_radix(10, Some(8)), epsilon.to_string_radix(10, Some(8)));
                 }
             }
             Ok(row_bound)
@@ -543,7 +544,11 @@ mod tests {
                 for row in 0..n {
                     bad[row * n + second] = bad[row * n + first].clone();
                 }
-                assert!(validate(&identity, &one, &zero, &bad, n, p).is_err());
+                let error = validate(&identity, &one, &zero, &bad, n, p).unwrap_err();
+                assert!(error.contains("full basis Gram row") && error.contains("at column"));
+                assert!(
+                    error.contains("partial row upper") && error.contains("precision 128 bits")
+                );
             }
         }
         let d = (1..=n).map(|j| Float::with_val(p, j)).collect::<Vec<_>>();

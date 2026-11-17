@@ -10,6 +10,7 @@ pub struct RunResources(Arc<Inner>, bool);
 struct Inner {
     maximum_bytes: u64,
     worker_limit: usize,
+    advisory: bool,
     state: Mutex<Usage>,
     released: Condvar,
     cancelled: std::sync::atomic::AtomicBool,
@@ -77,6 +78,54 @@ impl MemoryReservation {
     pub fn belongs_to(&self, resources: &RunResources) -> bool {
         Arc::ptr_eq(&self.resources.0, &resources.0)
     }
+
+    /// Transfer a completed workspace to its retained output without an
+    /// uncharged interval or counting that output in both reservations.
+    pub fn into_retained(mut self, bytes: u64) -> Result<Self, ConfigError> {
+        if !self.working {
+            return Err(ConfigError::new(
+                "only a working reservation can be transferred",
+            ));
+        }
+        {
+            let mut state = self
+                .resources
+                .0
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.resources.check_cancelled()?;
+            let other = state.retained + (state.working - self.bytes);
+            let total = other
+                .checked_add(bytes)
+                .ok_or_else(|| ConfigError::new("retained accounting overflow"))?;
+            if total > self.resources.0.maximum_bytes
+                && (!self.resources.estimates_are_advisory()
+                    || state.retained + bytes > self.resources.maximum_bytes())
+            {
+                return Err(ConfigError::new(format!("run memory budget exceeded transferring {bytes} retained bytes with {other} bytes already in use")));
+            }
+            self.release_working(&mut state);
+            state.retained += bytes;
+            state.peak = state.peak.max(total);
+            self.resources.0.released.notify_all();
+        }
+        self.working = false;
+        self.bytes = bytes;
+        Ok(self)
+    }
+
+    fn release_working(&self, state: &mut Usage) {
+        state.working -= self.bytes;
+        let count = state
+            .owners
+            .get_mut(&self.owner)
+            .expect("reservation owner");
+        *count -= 1;
+        if *count == 0 {
+            state.owners.remove(&self.owner);
+        }
+    }
 }
 impl Drop for MemoryReservation {
     fn drop(&mut self) {
@@ -87,15 +136,7 @@ impl Drop for MemoryReservation {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.working {
-            state.working -= self.bytes;
-            let count = state
-                .owners
-                .get_mut(&self.owner)
-                .expect("reservation owner");
-            *count -= 1;
-            if *count == 0 {
-                state.owners.remove(&self.owner);
-            }
+            self.release_working(&mut state);
         } else {
             state.retained -= self.bytes;
         }
@@ -109,6 +150,17 @@ impl RunResources {
     /// Limit on the numerical pool, not on all process threads.
     /// Owners and prefetch coordinators may also perform serial numerical work.
     pub fn with_worker_limit(maximum_bytes: u64, worker_limit: usize) -> Result<Self, ConfigError> {
+        Self::with_memory_policy(maximum_bytes, worker_limit, false)
+    }
+
+    /// A run whose owner enforces the actual memory limit externally. Estimates
+    /// for required numerical work may exceed the budget. Optional work, input
+    /// bounds, integer overflow and cancellation still have strict checks.
+    pub fn with_memory_policy(
+        maximum_bytes: u64,
+        worker_limit: usize,
+        advisory: bool,
+    ) -> Result<Self, ConfigError> {
         if worker_limit == 0 {
             return Err(ConfigError::new("run worker limit must be positive"));
         }
@@ -119,6 +171,7 @@ impl RunResources {
             Arc::new(Inner {
                 maximum_bytes,
                 worker_limit,
+                advisory,
                 state: Mutex::new(Usage::default()),
                 released: Condvar::new(),
                 cancelled: std::sync::atomic::AtomicBool::new(false),
@@ -147,6 +200,9 @@ impl RunResources {
     }
     pub fn worker_limit(&self) -> usize {
         self.0.worker_limit
+    }
+    pub fn estimates_are_advisory(&self) -> bool {
+        self.0.advisory
     }
     pub fn maximum_bytes(&self) -> u64 {
         self.0.maximum_bytes
@@ -185,7 +241,7 @@ impl RunResources {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.check_cancelled()?;
         let used = s.retained + s.working;
-        if bytes == 0 || bytes > self.maximum_bytes() - used {
+        if bytes == 0 || bytes > self.maximum_bytes().saturating_sub(used) {
             return Err(ConfigError::new(
                 "independent task exceeds available run budget",
             ));
@@ -218,21 +274,37 @@ impl RunResources {
         }
     }
     pub fn try_reserve_retained(&self, bytes: u64) -> Result<MemoryReservation, ConfigError> {
-        self.reserve(bytes, false, false)
+        self.reserve(bytes, false, false, false)
     }
     /// Wait only for active work to release memory. Retained results never cause
-    /// an indefinite wait: if they prevent admission, the caller gets an error.
+    /// an indefinite wait. In advisory mode an overestimate warns instead.
     pub fn reserve_working(&self, bytes: u64) -> Result<MemoryReservation, ConfigError> {
-        self.reserve(bytes, true, true)
+        self.reserve(bytes, true, true, self.estimates_are_advisory())
     }
     pub fn try_reserve_working(&self, bytes: u64) -> Result<MemoryReservation, ConfigError> {
-        self.reserve(bytes, true, false)
+        self.reserve(bytes, true, false, false)
+    }
+    /// Required scratch space without waiting on another owner. Speculative
+    /// work must use try_reserve_working so it can still defer or shrink.
+    pub fn try_reserve_estimated_working(
+        &self,
+        bytes: u64,
+    ) -> Result<MemoryReservation, ConfigError> {
+        self.reserve(bytes, true, false, self.estimates_are_advisory())
+    }
+    /// Conservative estimate for a required result, never optional memo storage.
+    pub fn try_reserve_estimated_retained(
+        &self,
+        bytes: u64,
+    ) -> Result<MemoryReservation, ConfigError> {
+        self.reserve(bytes, false, false, self.estimates_are_advisory())
     }
     fn reserve(
         &self,
         bytes: u64,
         working: bool,
         wait: bool,
+        advisory: bool,
     ) -> Result<MemoryReservation, ConfigError> {
         let mut s = self
             .0
@@ -246,30 +318,42 @@ impl RunResources {
                 .retained
                 .checked_add(s.working)
                 .expect("admitted run accounting");
-            if bytes <= self.0.maximum_bytes - used {
+            let total = used
+                .checked_add(bytes)
+                .ok_or_else(|| ConfigError::new("run memory accounting overflow"))?;
+            let over = total > self.maximum_bytes();
+            let independent_can_admit =
+                self.1 && s.independent > 0 && total - s.independent <= self.maximum_bytes();
+            let can_wait = wait
+                && !s.owners.contains_key(&owner)
+                && s.working != 0
+                && bytes <= self.maximum_bytes().saturating_sub(s.retained);
+            if !over || (advisory && !independent_can_admit && !can_wait) {
+                let prior = (s.retained, s.working);
                 if working {
                     s.working += bytes;
                     *s.owners.entry(owner).or_default() += 1;
                 } else {
                     s.retained += bytes;
                 }
-                s.peak = s.peak.max(used + bytes);
-                return Ok(MemoryReservation {
+                s.peak = s.peak.max(total);
+                let guard = MemoryReservation {
                     resources: self.clone(),
                     bytes,
                     working,
                     owner,
-                });
+                };
+                // Progress sinks may query the ledger. Never call them while locked.
+                drop(s);
+                if over {
+                    crate::progress_message!(
+                        "warning: estimated run memory exceeds budget: requested={bytes}, retained={}, working={}, projected={total}, maximum={}; continuing under external memory limit",
+                        prior.0, prior.1, self.maximum_bytes()
+                    );
+                }
+                return Ok(guard);
             }
-            let independent_can_admit = self.1
-                && s.independent > 0
-                && bytes <= self.0.maximum_bytes - (used - s.independent);
-            if !independent_can_admit
-                && (!wait
-                    || s.owners.contains_key(&owner)
-                    || s.working == 0
-                    || bytes > self.0.maximum_bytes.saturating_sub(s.retained))
-            {
+            if !independent_can_admit && !can_wait {
                 return Err(ConfigError::new(format!("run memory budget exceeded: requested={bytes}, retained={}, working={}, maximum={}",s.retained,s.working,self.0.maximum_bytes)));
             }
             s = self
@@ -282,7 +366,61 @@ impl RunResources {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn externally_limited_run_accounts_for_projections_and_keeps_strict_guards() {
+        let run = RunResources::with_memory_policy(100, 2, true).unwrap();
+        let messages = crate::MessageCapture::default();
+        let retained = run.try_reserve_retained(10).unwrap();
+        crate::with_message_capture(Some(messages.clone()), || {
+            let workspace = run.reserve_working(95).unwrap();
+            assert_eq!(run.usage().working_bytes, 95);
+            assert!(run.try_reserve_independent(1).is_err());
+            assert!(run.try_reserve_working(1).is_err());
+            assert!(run.try_reserve_retained(1).is_err());
+            assert!(run.check_workers(3).is_err());
+            assert!(run.reserve_working(u64::MAX).is_err());
+            let nested = run.try_reserve_estimated_working(10).unwrap();
+            assert_eq!(run.usage().peak_bytes, 115);
+            drop(nested);
+            let output = workspace.into_retained(5).unwrap();
+            assert_eq!(run.usage().retained_bytes, 15);
+            assert_eq!(run.usage().working_bytes, 0);
+            drop(output);
+        });
+        let log = messages.take();
+        assert_eq!(log.len(), 2);
+        assert!(log[0].contains("projected=105, maximum=100"));
+        drop(retained);
+        assert_eq!(run.usage().retained_bytes, 0);
+        run.cancel();
+        assert!(run.reserve_working(101).is_err());
+        assert!(run.try_reserve_estimated_retained(1).is_err());
+        assert!(RunResources::new(100)
+            .unwrap()
+            .try_reserve_estimated_working(101)
+            .is_err());
+    }
+
     use super::*;
+    #[test]
+    fn workspace_transfers_charge_atomically_and_releases_it_on_failure() {
+        let run = RunResources::new(100).unwrap();
+        let other = run.try_reserve_retained(20).unwrap();
+        let retained = run.reserve_working(80).unwrap().into_retained(70).unwrap();
+        assert_eq!(
+            (run.usage().retained_bytes, run.usage().working_bytes),
+            (90, 0)
+        );
+        drop(retained);
+        assert!(run.reserve_working(30).unwrap().into_retained(81).is_err());
+        assert_eq!(
+            (run.usage().retained_bytes, run.usage().working_bytes),
+            (20, 0)
+        );
+        let larger = run.reserve_working(30).unwrap().into_retained(80).unwrap();
+        drop((larger, other));
+        assert_eq!(run.usage().retained_bytes, 0);
+    }
     #[test]
     fn independent_task_cannot_turn_foreground_admission_into_a_failure() {
         let base = RunResources::new(100).unwrap();

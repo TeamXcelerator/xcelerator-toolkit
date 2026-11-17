@@ -518,7 +518,7 @@ fn apply_rows_with_backend(
                 .context(ContractionAdmission)
         })?;
         let _operands_reservation = resources
-            .try_reserve_working(operands_bytes as u64)
+            .try_reserve_estimated_working(operands_bytes as u64)
             .map_err(|error| anyhow::anyhow!(error).context(ContractionAdmission))?;
         let columns = (0..inner)
             .flat_map(|k| {

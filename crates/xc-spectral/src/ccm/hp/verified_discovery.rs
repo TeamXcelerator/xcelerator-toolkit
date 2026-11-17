@@ -37,7 +37,7 @@ fn dyadic_denominator_bits(value: &Float) -> u128 {
 
 fn reserve_workspace(bytes: u128) -> Result<Option<xc_core::MemoryReservation>> {
     let maximum = super::source_working_budget()?;
-    if bytes > maximum {
+    if crate::ccm::capture_runtime::reject_projection("exact discovery", bytes, maximum) {
         bail!(
             "exact discovery exceeds the coefficient workspace budget: estimated_bytes={bytes}, maximum_working_bytes={maximum}"
         );
@@ -45,7 +45,7 @@ fn reserve_workspace(bytes: u128) -> Result<Option<xc_core::MemoryReservation>> 
     xc_core::RunResources::current()
         .map(|resources| {
             let bytes = u64::try_from(bytes)?;
-            Ok(resources.try_reserve_working(bytes)?)
+            Ok(resources.try_reserve_estimated_working(bytes)?)
         })
         .transpose()
 }

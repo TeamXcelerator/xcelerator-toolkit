@@ -335,7 +335,13 @@ pub(crate) fn weighted_report(
             &Float::with_val(p, excluded),
         );
         if let Some(limit) = o.maximum_working_bytes {
-            if super::extended_research::atom_math::scratch_bytes(&included, 1, p)? > limit {
+            if crate::ccm::capture_runtime::reject_projection(
+                "finite atom kernel",
+                u128::from(super::extended_research::atom_math::scratch_bytes(
+                    &included, 1, p,
+                )?),
+                u128::from(limit),
+            ) {
                 rr.outcome = "unresolved_denominator".into();
                 rr.notes.push(
                     "finite atom kernel scratch estimate exceeds explicit working-byte budget"
@@ -752,6 +758,7 @@ mod ladder_tests {
             rows.push(rr);
         }
         let report = ExtendedAnalysis {
+            execution_budget_limited: false,
             diagnostic: "band_reconstruction".into(),
             outcome: "partial_unresolved".into(),
             reason: Some("required positivity failed".into()),

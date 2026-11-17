@@ -88,10 +88,14 @@ fn reserve_attempt(bytes: u128) -> Result<Option<xc_core::MemoryReservation>> {
     if let Some(resources) = xc_core::RunResources::current() {
         // A child can be joined by an owner holding prepared geometry. Waiting
         // on that owner's memory would deadlock; refusal never advances guards.
-        Ok(Some(resources.try_reserve_working(bytes)?))
+        Ok(Some(resources.try_reserve_estimated_working(bytes)?))
     } else {
         let maximum = super::source_working_budget()?;
-        if u128::from(bytes) > maximum {
+        if crate::ccm::capture_runtime::reject_projection(
+            "root response",
+            u128::from(bytes),
+            maximum,
+        ) {
             bail!("run memory budget exceeded: root-response workspace requested={bytes}, maximum={maximum}");
         }
         Ok(None)

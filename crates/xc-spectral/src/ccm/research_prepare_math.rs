@@ -131,14 +131,17 @@ pub(super) fn square_sum(x: &[Float], p: u32) -> Result<Float> {
     )?;
     let resources = match xc_core::RunResources::current() {
         Some(resources) => resources,
-        None => xc_core::RunResources::new(
+        None => crate::ccm::capture_runtime::research_resources(
             super::capture_runtime::CaptureResourcePolicy::from_environment()?
                 .maximum_working_bytes,
+            usize::MAX,
         )?,
     };
-    let _workspace = resources.try_reserve_working(bytes).map_err(|error| {
-        anyhow::anyhow!("preparation exact square exceeds remaining workspace: {error}")
-    })?;
+    let _workspace = resources
+        .try_reserve_estimated_working(bytes)
+        .map_err(|error| {
+            anyhow::anyhow!("preparation exact square exceeds remaining workspace: {error}")
+        })?;
     let mut q = Rational::new();
     for x in x {
         let v = source(x)?;
@@ -618,9 +621,10 @@ pub(super) fn forms(
                 matrix.iter().chain(v).all(Float::is_finite),
                 "nonfinite preparation form source"
             );
-            xc_core::RunResources::new(
+            crate::ccm::capture_runtime::research_resources(
                 super::capture_runtime::CaptureResourcePolicy::from_environment()?
                     .maximum_working_bytes,
+                usize::MAX,
             )?
         }
     };
@@ -658,9 +662,11 @@ fn forms_gmp(
             .ok_or_else(|| anyhow::anyhow!("preparation exact form size overflow"))?
             .div_ceil(8),
     )?;
-    let _workspace = resources.try_reserve_working(bytes).map_err(|error| {
-        anyhow::anyhow!("preparation exact form exceeds remaining workspace: {error}")
-    })?;
+    let _workspace = resources
+        .try_reserve_estimated_working(bytes)
+        .map_err(|error| {
+            anyhow::anyhow!("preparation exact form exceeds remaining workspace: {error}")
+        })?;
     let v = v.iter().map(source).collect::<Result<Vec<_>>>()?;
     // Rows of A*V and the (i, j) pairs are independent exact sums. Each keeps
     // the serial summation order and budget checks; the first failure in the
@@ -863,9 +869,11 @@ pub(super) fn split(
     // adds no source-domain rejection; original source/check errors occur in
     // their original order below, including after an earlier large target.
     let scratch = split_scalar_bytes(actual, head)?;
-    let _scratch = resources.try_reserve_working(scratch).map_err(|error| {
-        anyhow::anyhow!("preparation exact split exceeds remaining workspace: {error}")
-    })?;
+    let _scratch = resources
+        .try_reserve_estimated_working(scratch)
+        .map_err(|error| {
+            anyhow::anyhow!("preparation exact split exceeds remaining workspace: {error}")
+        })?;
     let mut target = p;
     for (a, h) in actual.iter().zip(head) {
         let difference = source(a)? - source(h)?;
@@ -1506,7 +1514,11 @@ mod tests {
                 .maximum_working_bytes,
         ) * 8;
         ensure!(
-            estimate * (d as u128 + 4) <= budget_bits,
+            !crate::ccm::capture_runtime::reject_projection(
+                "preparation exact form",
+                (estimate * (d as u128 + 4)).div_ceil(8),
+                budget_bits / 8
+            ),
             "preparation exact form exceeds the declared workspace budget"
         );
         let v = v.iter().map(source).collect::<Result<Vec<_>>>()?;

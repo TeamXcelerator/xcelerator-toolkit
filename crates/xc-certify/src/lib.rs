@@ -642,11 +642,11 @@ pub enum CertificateClaim {
     MatrixInertia,
     EigenvalueEnclosure,
     SpectralGap,
-    GeneralizedRayleighLowerBound,
-    RootIsolation,
-    RootCount,
-    SpectralWindowCompleteness,
-    Custom { name: String },
+    /// A named structural claim with required evidence digests. Consumers supply
+    /// its mathematical verifier.
+    Custom {
+        name: String,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -776,10 +776,7 @@ impl CertificateBundle {
             CertificateClaim::MatrixInertia => self.inertia.is_none(),
             CertificateClaim::EigenvalueEnclosure => self.eigenvalue_enclosures.is_empty(),
             CertificateClaim::SpectralGap => self.spectral_gap.is_none(),
-            CertificateClaim::RootCount
-            | CertificateClaim::RootIsolation
-            | CertificateClaim::SpectralWindowCompleteness
-            | CertificateClaim::GeneralizedRayleighLowerBound => true,
+            CertificateClaim::Custom { .. } => self.evidence_digests.is_empty(),
             _ => false,
         };
         if missing_record {
@@ -871,7 +868,7 @@ pub fn verify_bundle(bundle: &CertificateBundle) -> VerificationReport {
 #[cfg(feature = "hp")]
 pub mod exact {
     use super::{
-        sha256_hex, CertificateError, CertificationErrorBudget, ContentDigest,
+        CertificateError, CertificationErrorBudget, ContentDigest,
         EigenvalueCountBoundaryCertificate, ExactRationalIntervalRecord, ExactRationalRecord,
         ExactSelectedEigenvalueEnclosure, ExactSpectralGapCertificate,
         IntervalEigenvalueCountCertificate, IntervalEigenvalueCountResult,
@@ -901,6 +898,24 @@ pub mod exact {
         ExactRationalIntervalRecord {
             lower: rational_record(value.lower()),
             upper: rational_record(value.upper()),
+        }
+    }
+
+    /// Serialize exact intervals as a flat array in input order. Only one
+    /// block of decimal records is live, including when nested in a digest.
+    pub struct IntervalRecords<'a>(pub &'a [RationalInterval]);
+
+    impl serde::Serialize for IntervalRecords<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            use rayon::prelude::*;
+            use serde::ser::SerializeSeq;
+            let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+            for block in self.0.chunks(256) {
+                for record in block.par_iter().map(interval_record).collect::<Vec<_>>() {
+                    seq.serialize_element(&record)?;
+                }
+            }
+            seq.end()
         }
     }
 
@@ -1053,11 +1068,15 @@ pub mod exact {
         certificate: &PortableIntervalInertiaCertificate,
     ) -> Result<(), CertificateError> {
         certificate.validate_structure()?;
-        let matrix = certificate
-            .matrix_row_major
-            .iter()
-            .map(parse_interval)
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut matrix = Vec::new();
+        matrix
+            .try_reserve_exact(certificate.matrix_row_major.len())
+            .map_err(|error| {
+                CertificateError::Invalid(format!("cannot reserve inertia replay matrix: {error}"))
+            })?;
+        for record in &certificate.matrix_row_major {
+            matrix.push(parse_interval(record)?);
+        }
         let recomputed = match certificate.schema_version {
             1 => interval_symmetric_ldlt_inertia_with_budget(
                 &matrix,
@@ -1123,7 +1142,7 @@ pub mod exact {
         match verify_portable_interval_inertia_exact(certificate) {
             Ok(()) => VerificationReport {
                 valid: true,
-                mathematical_claim_verified: true,
+                mathematical_claim_verified: certificate.zero_or_unresolved == 0,
                 checks: vec![
                     "certificate and matrix digests verified".to_owned(),
                     "exact matrix endpoint ordering and symmetry verified".to_owned(),
@@ -1552,7 +1571,7 @@ pub mod exact {
         // valid n*n allocation, every offset is at most n*n - 1.
         if dimension == 0 || dimension.checked_mul(dimension) != Some(matrix.len()) {
             return Err((
-                boundary_name.to_owned(),
+                "configuration".to_owned(),
                 "eigenvalue count requires a nonempty square matrix".to_owned(),
             ));
         }
@@ -1590,6 +1609,11 @@ pub mod exact {
             }),
             Ok(IntervalInertiaResult::Inconclusive { reason, .. }) => {
                 Err((boundary_name.to_owned(), reason))
+            }
+            // An arithmetic error is distinct from an unresolved signed pivot.
+            // Precision-adaptive consumers may retry the latter.
+            Err(error) if precision.is_some() => {
+                Err((format!("{boundary_name} arithmetic"), error.to_string()))
             }
             Err(error) => Err((boundary_name.to_owned(), error.to_string())),
         }
@@ -1668,13 +1692,11 @@ pub mod exact {
         matrix: &[RationalInterval],
         dimension: usize,
     ) -> Result<ContentDigest, CertificateError> {
-        let records = matrix.iter().map(interval_record).collect::<Vec<_>>();
-        let bytes = serde_json::to_vec(&(dimension, records)).map_err(|error| {
+        ContentDigest::sha256_json(&(dimension, IntervalRecords(matrix))).map_err(|error| {
             CertificateError::Invalid(format!(
                 "failed to serialize selected-eigenvalue matrix: {error}"
             ))
-        })?;
-        Ok(ContentDigest(sha256_hex(&bytes)))
+        })
     }
 
     fn validate_selected_eigenvalue_enclosure(
@@ -2526,24 +2548,15 @@ mod tests {
         bundle.refresh_certificate_id().unwrap();
         assert!(bundle.validate_structure().is_ok());
         for claim in [
-            CertificateClaim::RootCount,
-            CertificateClaim::RootIsolation,
-            CertificateClaim::SpectralWindowCompleteness,
-            CertificateClaim::GeneralizedRayleighLowerBound,
+            "root_count",
+            "root_isolation",
+            "spectral_window_completeness",
+            "generalized_rayleigh_lower_bound",
         ] {
-            let mut missing = bundle.clone();
-            missing.claim = claim;
-            missing.inertia = None;
-            missing.refresh_certificate_id().unwrap();
-            let report = verify_bundle(&missing);
             assert!(
-                !report.valid,
-                "unsupported claim cannot verify without a proof record"
+                serde_json::from_value::<CertificateClaim>(serde_json::json!({"claim":claim}))
+                    .is_err()
             );
-            assert!(report
-                .errors
-                .iter()
-                .any(|message| message.contains("required record")));
         }
 
         let uncited_id = bundle.certificate_id.clone();
@@ -2642,6 +2655,21 @@ mod tests {
 
 #[cfg(all(test, feature = "hp"))]
 mod exact_inertia_tests {
+    #[test]
+    fn streamed_interval_record_rows_match_the_materialized_wire_bytes() {
+        use super::exact::{interval_record, IntervalRecords};
+        let values: Vec<_> = (-258..259)
+            .map(|i| xc_numerics::interval::RationalInterval::point(rug::Rational::from((i, 257))))
+            .collect();
+        for length in [0, 1, 255, 256, 257, values.len()] {
+            let slice = &values[..length];
+            let expected: Vec<_> = slice.iter().map(interval_record).collect();
+            assert_eq!(
+                serde_json::to_vec(&(length, IntervalRecords(slice))).unwrap(),
+                serde_json::to_vec(&(length, expected)).unwrap()
+            );
+        }
+    }
     use super::exact::{
         build_portable_interval_inertia_certificate,
         build_portable_selected_eigenvalue_certificate, certify_exact_spectral_gap,

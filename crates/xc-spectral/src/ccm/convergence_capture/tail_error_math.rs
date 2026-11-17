@@ -15,7 +15,11 @@ fn check<'a>(values: impl Iterator<Item = &'a Rational>, limit: u64) -> Result<(
     if bits > 67_108_864 {
         bail!("exact tail perturbation exceeds 64 Mbit rational budget");
     }
-    if bits.div_ceil(8) * 4 + values.len() as u128 * 128 > u128::from(limit) {
+    if crate::ccm::capture_runtime::reject_projection(
+        "tail perturbation",
+        bits.div_ceil(8) * 4 + values.len() as u128 * 128,
+        u128::from(limit),
+    ) {
         bail!("exact tail perturbation algebra exceeds workspace budget");
     }
     Ok(())

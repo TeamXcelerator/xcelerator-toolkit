@@ -227,7 +227,17 @@
           ]
         },
         "maximum_directional_guard_bits": {
-          "const": 4096
+          "enum": [
+            4096,
+            8192,
+            16384,
+            32768,
+            65536,
+            131072,
+            262144,
+            524288,
+            1048576
+          ]
         },
         "directional_output": {
           "const": "midpoints_with_outward_decimal_enclosures_v1"

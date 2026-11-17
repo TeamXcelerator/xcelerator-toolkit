@@ -87,7 +87,7 @@ fn crosschecked_capture_requests_conditioning() {
     assert!(options.captures_root_conditioning());
 }
 
-fn with_remaining_cache(test: impl FnOnce(&ArtifactCacheContext<'_>)) {
+pub(super) fn with_remaining_cache(test: impl FnOnce(&ArtifactCacheContext<'_>)) {
     use xc_cache::*;
     let root = crate::fresh_test_dir("remaining-ccm-cache");
     let resolver = CacheResolver::new(vec![CacheLayer {
@@ -255,13 +255,24 @@ fn wide_cached_window_admits_only_the_requested_converged_prefix() {
                 1, &seeds[..3], &context(xc_cache::ArtifactExecutionCacheMode::PreferReuse),
             )?;
             assert!(projected, "head must actually come from the retained wider window");
-            assert_eq!(reused_manifest.content_digest, wide_manifest.content_digest);
-            let (fresh, _, projected) = resolve(
+            assert_ne!(reused_manifest.key, wide_manifest.key);
+            let (fresh, cold_manifest, projected) = resolve(
                 1, &seeds[..3], &context(xc_cache::ArtifactExecutionCacheMode::Refresh),
             )?;
             assert!(!projected, "control must compute the requested prefix afresh");
             assert_eq!(root_selection_digest(&head)?, root_selection_digest(&fresh)?);
             assert_eq!(root_selection_digest(&head)?, root_selection_digest(&wide[..3])?);
+            assert_eq!(reused_manifest.key, cold_manifest.key);
+            assert_eq!(reused_manifest.content_digest, cold_manifest.content_digest);
+            assert_eq!(reused_manifest.dependencies, cold_manifest.dependencies);
+            let (_, exact, projected_again) = resolve(1, &seeds[..3], &context(xc_cache::ArtifactExecutionCacheMode::PreferReuse))?;
+            assert!(!projected_again);
+            assert_eq!(exact.content_digest, cold_manifest.content_digest);
+            let (_, middle, used_wide) = resolve(2, &seeds[1..3], &context(xc_cache::ArtifactExecutionCacheMode::PreferReuse))?;
+            assert!(used_wide);
+            let (_, middle_cold, _) = resolve(2, &seeds[1..3], &context(xc_cache::ArtifactExecutionCacheMode::Refresh))?;
+            assert_eq!(middle.content_digest, middle_cold.content_digest);
+            assert_eq!(middle.key, middle_cold.key);
             for mode in [xc_cache::ArtifactExecutionCacheMode::PreferReuse,
                          xc_cache::ArtifactExecutionCacheMode::Refresh] {
                 let rejected = resolve(unresolved + 1, &seeds[unresolved..unresolved + 1], &context(mode));

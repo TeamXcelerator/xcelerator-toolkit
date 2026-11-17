@@ -57,7 +57,6 @@ struct Measurement {
     rows: Vec<Values>,
     precision: u32,
     complete: bool,
-    budget_limited: bool,
     /// Which step left an incomplete measurement unresolved.
     unresolved: Option<&'static str>,
     selected: Vec<usize>,
@@ -453,6 +452,42 @@ fn row_residuals(h: &[I], rhs: &[I], y: &[I], p: u32) -> Vec<I> {
         .map(|(row, rhs)| dot(row, y, p).sub(rhs))
         .collect()
 }
+// For symmetric H and H x_c = b_c, any point y_a gives
+// b_a^T x_c = y_a^T b_c - (H y_a - b_a)^T x_c.
+// The residual multiplies the solution uncertainty instead of the full
+// coupling. Both orientations and the direct dots must enclose the same
+// scalar. Never choose between contradictory bounds.
+fn refine_feedback(
+    direct: &I,
+    coupling: &[Vec<I>],
+    solutions: &[Vec<I>],
+    defects: &[Vec<I>],
+    a: usize,
+    c: usize,
+    p: u32,
+) -> Result<I> {
+    let intersect = |x: &I, y: &I| -> Result<I> {
+        x.try_intersection(y)?
+            .ok_or_else(|| anyhow::anyhow!("disjoint complement feedback enclosures"))
+    };
+    let mut bound = direct.clone();
+    if a != c {
+        bound = intersect(&bound, &dot(&coupling[c], &solutions[a], p))?;
+    }
+    for (l, r) in [(a, c), (c, a)] {
+        let midpoint = solutions[l]
+            .iter()
+            .map(I::midpoint_point)
+            .collect::<Vec<_>>();
+        let corrected = dot(&midpoint, &coupling[r], p).sub(&dot(&defects[l], &solutions[r], p));
+        bound = intersect(&bound, &corrected)?;
+        if a == c {
+            break;
+        }
+    }
+    Ok(bound)
+}
+
 #[allow(clippy::too_many_arguments)] // Source identities and precision/resource policy remain explicit.
 fn calculate(
     s: &RetainedState,
@@ -577,15 +612,14 @@ fn calculate(
         rows,
         precision: p,
         complete: false,
-        budget_limited: workspace > limit,
         unresolved: Some(unresolved),
         selected: basis.selected.clone(),
     };
     if workspace > limit {
-        return Ok(Some(partial(
-            rows,
-            "complement interval workspace exceeds working-byte budget",
-        )));
+        xc_core::progress_message!(
+            "warning: operator_cluster estimated dense workspace {workspace} bytes exceeds the \
+             working budget of {limit} bytes at {p} bits (dimension {n}). Continuing with the verified solve."
+        );
     }
     let mut right = du.clone();
     for a in 0..b {
@@ -661,6 +695,11 @@ fn calculate(
     };
     let _residual_phase = Phase::new(format!("residuals and feedback n={n} columns={b} p={p}"));
     let mut residuals = Vec::with_capacity(b);
+    // Keep previously successful guards unchanged. The low-rank terms
+    // are symmetric by construction, but the stored input must be too.
+    let can_refine = p == requested + MAXIMUM_GUARD_BITS
+        && (0..n).all(|i| (0..i).all(|j| m.entries[i * n + j] == m.entries[j * n + i]));
+    let mut defects = Vec::new();
     for (rhs, y) in coupling.iter().zip(&solutions) {
         // This residual concerns the midpoint vector in the scaled system.
         // Feedback itself uses the verified solution intervals above.
@@ -671,28 +710,41 @@ fn calculate(
                 .sqrt()?
                 .div(&norm2(rhs, p).sqrt()?.add(&I::from_i64(1, p)))?,
         );
+        if can_refine {
+            defects.push(residual);
+        }
     }
     let original_rows = rows.clone();
     for a in 0..b {
         for c in 0..b {
             let feedback = dot(&coupling[a], &solutions[c], p);
-            let mut effective = scale(&small[a * b + c].sub(&feedback), exponent)?;
-            if a == c {
-                effective = effective.add(&eigen)
-            }
             let row = &mut rows[a * b + c];
-            row.insert(
-                "signed_complement_feedback".into(),
-                scale(&feedback, exponent)?,
-            );
-            row.insert("effective_operator".into(), effective);
             row.insert("solve_relative_residual".into(), residuals[c].clone());
-            if !narrow_values(row, requested)? {
-                return Ok(Some(partial(
-                    original_rows,
-                    "complement feedback enclosure wider than the requested precision",
-                )));
+            let qualify = |row: &mut Values, feedback: &I| -> Result<bool> {
+                let mut effective = scale(&small[a * b + c].sub(feedback), exponent)?;
+                if a == c {
+                    effective = effective.add(&eigen);
+                }
+                row.insert(
+                    "signed_complement_feedback".into(),
+                    scale(feedback, exponent)?,
+                );
+                row.insert("effective_operator".into(), effective);
+                narrow_values(row, requested)
+            };
+            if qualify(row, &feedback)? {
+                continue;
             }
+            if can_refine {
+                let refined = refine_feedback(&feedback, &coupling, &solutions, &defects, a, c, p)?;
+                if qualify(row, &refined)? {
+                    continue;
+                }
+            }
+            return Ok(Some(partial(
+                original_rows,
+                "complement feedback enclosure wider than the requested precision",
+            )));
         }
     }
     Ok(Some(Measurement {
@@ -700,7 +752,6 @@ fn calculate(
         rows,
         precision: p,
         complete: true,
-        budget_limited: false,
         unresolved: None,
         selected: basis.selected,
     }))
@@ -788,14 +839,13 @@ pub(super) fn analyze(
                     "cluster guard vector scratch exceeds working-byte budget before any measurement",
                 ));
             };
-            measured.budget_limited = true;
             measured.unresolved = Some("cluster guard vector scratch exceeds working-byte budget");
             break;
         }
         if let Some(measured) =
             calculate(s, m, &raw, o, input, limit, requested, requested + guard)?
         {
-            let done = measured.complete || measured.budget_limited;
+            let done = measured.complete;
             accepted = Some(measured);
             if done {
                 break;
@@ -1241,6 +1291,49 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn cluster_feedback_recovers_cancellation_without_relaxing_width() -> Result<()> {
+        let p = 256;
+        let point = |n| I::from_i64(n, p);
+        let band = |n: i64| I::new(Float::with_val(p, n - 1), Float::with_val(p, n + 1)).unwrap();
+        // Identity system. Both orientations of the direct product are wide.
+        let rhs = vec![vec![point(3)], vec![point(6)]];
+        let wide = vec![vec![band(3)], vec![band(6)]];
+        let defects = vec![vec![point(0)], vec![point(0)]];
+        for (a, c, expected) in [(0, 0, 9), (0, 1, 18), (1, 0, 18)] {
+            let direct = dot(&rhs[a], &wide[c], p);
+            let qualifies = |v: I| narrow_values(&Values::from([("feedback".into(), v)]), 128);
+            assert!(!qualifies(direct.clone())?);
+            let tight = refine_feedback(&direct, &rhs, &wide, &defects, a, c, p)?;
+            assert_eq!(tight.lower(), &expected);
+            assert_eq!(tight.upper(), &expected);
+            assert!(qualifies(tight)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cluster_feedback_preserves_uncertainty_and_rejects_inconsistent_bounds() -> Result<()> {
+        let p = 256;
+        let point = |n| I::from_i64(n, p);
+        let rhs = vec![vec![point(3)], vec![point(6)]];
+        let wide =
+            [3, 6].map(|n| vec![I::new(Float::with_val(p, n), Float::with_val(p, n + 2)).unwrap()]);
+        let defects = vec![vec![point(1)], vec![point(1)]];
+        let direct = dot(&rhs[0], &wide[1], p);
+        let bound = refine_feedback(&direct, &rhs, &wide, &defects, 0, 1, p)?;
+        assert_eq!(bound.lower(), &18);
+        assert_eq!(bound.upper(), &18);
+        let uncertain = vec![vec![I::new(Float::with_val(p, 0), Float::with_val(p, 2))?]; 2];
+        let bound = refine_feedback(&direct, &rhs, &wide, &uncertain, 0, 1, p)?;
+        assert!(!narrow_values(
+            &Values::from([("feedback".into(), bound)]),
+            128
+        )?);
+        assert!(refine_feedback(&point(19), &rhs, &wide, &defects, 0, 1, p).is_err());
+        Ok(())
     }
 
     #[test]

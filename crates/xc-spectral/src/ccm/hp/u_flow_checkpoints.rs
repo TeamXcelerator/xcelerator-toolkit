@@ -105,22 +105,7 @@ impl<'a> Partial<'a> {
         xc_numerics::mpfr_interval::ensure_uniform_exponent_range().ok()?;
         // Unicode failure disables optional partial reuse; the original numerical
         // configuration validation still determines the original error.
-        let policy = std::env::vars_os()
-            .filter_map(|(name, value)| {
-                let name = name.to_str()?;
-                (name.starts_with("XC_PRIME_RESPONSE_")
-                    || name.starts_with("XC_ROOT_RESPONSE_")
-                    || name.starts_with("XC_CUDA_")
-                    || name.starts_with("XC_DENSE_")
-                    || name == "XC_RESPONSE_EVENT_BATCH")
-                    .then(|| {
-                        value
-                            .into_string()
-                            .ok()
-                            .map(|value| (name.to_owned(), value))
-                    })
-            })
-            .collect::<Option<BTreeMap<_, _>>>()?;
+        let policy = super::super::response_checkpoints::backend_policy().ok()?;
         // Table identity calculation is optional and admitted before allocation.
         let maximum_bits = tables
             .values()
@@ -151,6 +136,65 @@ impl<'a> Partial<'a> {
             #[cfg(test)]
             stop_after_prime: STOP_AFTER_PRIME.with(std::cell::Cell::get),
         })
+    }
+
+    pub(super) fn from_pinned(
+        store: &'a Checkpoints,
+        source: &PinnedInput,
+        work: u32,
+        count: usize,
+        event_batch: usize,
+        budget: u128,
+    ) -> Result<(Vec<[I; 3]>, Self)> {
+        xc_numerics::mpfr_interval::ensure_uniform_exponent_range()?;
+        let policy = serde_json::json!({
+            "semantics":"uflow-partial-directed-v1","event_batch":event_batch,
+            "policies":super::super::response_checkpoints::backend_policy()?,
+            "work":work, "count":count
+        });
+        anyhow::ensure!(
+            source.policy.as_ref() == Some(&policy) && source.len() == count.div_ceil(BLOCK_MODES),
+            "pinned u-flow policy or coverage differs"
+        );
+        let mut result = Vec::with_capacity(count);
+        for (index, start) in (0..count).step_by(BLOCK_MODES).enumerate() {
+            let end = (start + BLOCK_MODES).min(count);
+            let entries = (end - start) * 3;
+            let cap = payload_cap(entries, work).context("integral import size overflow")?;
+            let allowance = cap
+                .checked_mul(4)
+                .and_then(|n| n.checked_add(1 << 20))
+                .context("integral import workspace overflow")?;
+            anyhow::ensure!(
+                u128::from(allowance) <= budget,
+                "integral import exceeds workspace"
+            );
+            let _reservation =
+                reserve(allowance).context("cannot reserve integral input workspace")?;
+            let block: Intervals = source.read(index, cap)?;
+            let (next, values) = block.decode(work, start, entries, end, end - start)?;
+            anyhow::ensure!(next == end, "pinned u-flow block incomplete");
+            let mut values = values.into_iter();
+            for _ in start..end {
+                result.push([
+                    values.next().unwrap(),
+                    values.next().unwrap(),
+                    values.next().unwrap(),
+                ]);
+            }
+        }
+        xc_core::progress_message!("u-flow integral blocks: reused {count}/{count} modes at {work} bits from pinned inventory {}",source.digest.0);
+        Ok((
+            result,
+            Self {
+                store,
+                binding: format!("pinned-{}", source.digest.0),
+                budget,
+                resources: xc_core::RunResources::current(),
+                #[cfg(test)]
+                stop_after_prime: STOP_AFTER_PRIME.with(std::cell::Cell::get),
+            },
+        ))
     }
 
     fn label(&self, kind: &str, work: u32, start: usize) -> String {

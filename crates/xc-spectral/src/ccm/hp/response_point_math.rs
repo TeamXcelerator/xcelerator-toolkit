@@ -23,8 +23,12 @@ fn reserve_point_workspace(bytes: u128) -> Result<Option<xc_core::MemoryReservat
     })?;
     if let Some(resources) = xc_core::RunResources::current() {
         // Never wait for an owner that may already hold prepared sources.
-        Ok(Some(resources.try_reserve_working(bytes)?))
-    } else if u128::from(bytes) > super::source_working_budget()? {
+        Ok(Some(resources.try_reserve_estimated_working(bytes)?))
+    } else if crate::ccm::capture_runtime::reject_projection(
+        "response point",
+        u128::from(bytes),
+        super::source_working_budget()?,
+    ) {
         bail!("run memory budget exceeded: response point workspace requested={bytes}")
     } else {
         Ok(None)
@@ -109,9 +113,11 @@ fn source_precision<'a>(values: impl Iterator<Item = &'a Float>, p: u32) -> Resu
     Ok(working)
 }
 fn point_workspace(working: u32, count: usize) -> Result<()> {
-    if count as u128 * (u128::from(working + 4096).div_ceil(8) + 96) * 32
-        > super::source_working_budget()?
-    {
+    if crate::ccm::capture_runtime::reject_projection(
+        "response point",
+        count as u128 * (u128::from(working + 4096).div_ceil(8) + 96) * 32,
+        super::source_working_budget()?,
+    ) {
         bail!("response point arithmetic exceeds the workspace budget");
     }
     Ok(())
@@ -138,9 +144,11 @@ fn dense_workspace(
     work: u32,
     working_floats: u128,
 ) -> Result<()> {
-    if dense_workspace_bytes(entries, vectors, source_precision, work, working_floats)
-        > super::source_working_budget()?
-    {
+    if crate::ccm::capture_runtime::reject_projection(
+        "response point",
+        dense_workspace_bytes(entries, vectors, source_precision, work, working_floats),
+        super::source_working_budget()?,
+    ) {
         bail!(
             "response dense point arithmetic exceeds the declared workspace at {work} working bits"
         );

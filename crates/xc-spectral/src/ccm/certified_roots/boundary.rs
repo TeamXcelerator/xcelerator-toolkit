@@ -168,7 +168,13 @@ pub(in crate::ccm) fn response_points(
     );
     if workspace_bytes
         .checked_add(other_workspace_bytes)
-        .is_none_or(|bytes| bytes > limit)
+        .is_none_or(|bytes| {
+            crate::ccm::capture_runtime::reject_projection(
+                "exact response point conversion",
+                bytes,
+                limit,
+            )
+        })
     {
         bail!("exact response point conversion exceeds the rational workspace budget: exact_bytes={workspace_bytes}, other_bytes={other_workspace_bytes}, maximum_working_bytes={limit}");
     }
@@ -176,7 +182,7 @@ pub(in crate::ccm) fn response_points(
         resources
             .as_ref()
             .map(|r| {
-                r.try_reserve_working(workspace_bytes.try_into().map_err(|_| {
+                r.try_reserve_estimated_working(workspace_bytes.try_into().map_err(|_| {
                     xc_core::ConfigError::new("exact response workspace exceeds u64")
                 })?)
             })

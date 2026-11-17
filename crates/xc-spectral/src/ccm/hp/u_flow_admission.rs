@@ -13,7 +13,7 @@ pub(super) struct Admission {
 }
 
 fn reserve(resources: &RunResources, bytes: u128) -> Result<MemoryReservation> {
-    Ok(resources.try_reserve_working(u64::try_from(bytes)?)?)
+    Ok(resources.try_reserve_estimated_working(u64::try_from(bytes)?)?)
 }
 
 /// Exact numerator/denominator bit lengths of a finite dyadic, without creating
@@ -168,7 +168,15 @@ pub(super) fn prepare(
         if workers == 1 {
             one_worker = already_owned + peak;
         }
-        if already_owned + peak <= maximum {
+        if already_owned + peak <= maximum
+            || (workers == 1
+                && resources.estimates_are_advisory()
+                && !crate::ccm::capture_runtime::reject_projection(
+                    "u-flow single worker",
+                    already_owned + peak,
+                    maximum,
+                ))
+        {
             selected = Some(Admission {
                 workers,
                 host_workers,
@@ -213,8 +221,8 @@ pub(super) fn reserve_fixed(
     resources: &RunResources,
     admission: &Admission,
 ) -> Result<(MemoryReservation, MemoryReservation)> {
-    let fixed = resources.try_reserve_working(admission.fixed_bytes)?;
-    let output = resources.try_reserve_retained(admission.output_bytes)?;
+    let fixed = resources.try_reserve_estimated_working(admission.fixed_bytes)?;
+    let output = resources.try_reserve_estimated_retained(admission.output_bytes)?;
     Ok((fixed, output))
 }
 

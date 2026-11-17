@@ -94,7 +94,11 @@ fn exact_contraction(
             )
             .saturating_add(8),
     );
-    if needed > bytes {
+    if crate::ccm::capture_runtime::reject_projection(
+        "band contraction",
+        u128::from(needed),
+        u128::from(bytes),
+    ) {
         bail!("band contraction exact workspace budget exceeded");
     }
     let sums = a
@@ -166,10 +170,14 @@ pub(crate) fn rayleigh(
     // Retain both exact sums, denominator operands and signed-numerator copies
     // in addition to the contraction's own per-worker arithmetic accounting.
     let retained = (MAX_BITS as u64 / 8 + 128).saturating_mul(8);
-    if fixed.saturating_add(retained) >= bytes {
+    if crate::ccm::capture_runtime::reject_projection(
+        "finite quadratic form",
+        u128::from(fixed) + u128::from(retained) + 1,
+        u128::from(bytes),
+    ) {
         bail!("finite quadratic form workspace budget exceeded");
     }
-    let scratch = bytes - fixed - retained;
+    let scratch = bytes.saturating_sub(fixed).saturating_sub(retained);
     let one = vec![Float::with_val(work, 1); n];
     let (den, de) = exact_contraction(vector, vector, &one, work, scratch)?;
     if den <= 0 {
@@ -207,7 +215,11 @@ pub(crate) fn polynomial_inverse_moments(
         );
     }
     let retained = (MAX_BITS as u64 / 8 + 128) * 8;
-    if bytes <= retained {
+    if crate::ccm::capture_runtime::reject_projection(
+        "finite polynomial inverse moments",
+        u128::from(retained) + 1,
+        u128::from(bytes),
+    ) {
         bail!("finite polynomial inverse-moment workspace budget exceeded");
     }
     let work = p + 2;
@@ -227,9 +239,14 @@ pub(crate) fn polynomial_inverse_moments(
         .collect::<Result<Vec<_>>>()?;
     let one = Float::with_val(work, 1);
     let ratio = |a: &[Float], b: &[Float], w: &[Float], den: [Float; 3]| -> Result<Float> {
-        let (num, ne) = exact_contraction(a, b, w, work, bytes - retained)?;
-        let (den, de) =
-            exact_contraction(&den[..1], &den[1..2], &den[2..], work, bytes - retained)?;
+        let (num, ne) = exact_contraction(a, b, w, work, bytes.saturating_sub(retained))?;
+        let (den, de) = exact_contraction(
+            &den[..1],
+            &den[1..2],
+            &den[2..],
+            work,
+            bytes.saturating_sub(retained),
+        )?;
         if den.is_zero() {
             bail!("polynomial inverse-moment denominator is zero");
         }
@@ -282,7 +299,11 @@ pub(crate) fn inverse_moments(roots: &[Float], p: u32, bytes: u64) -> Result<[Fl
     let exponent = i64::from(maximum.get_exp().unwrap());
     for extra in [64, 128, 256, 512, 1024, 2048, 4096] {
         let work = p + extra;
-        if (u64::from(work).div_ceil(8) + 64).saturating_mul(96) > bytes {
+        if crate::ccm::capture_runtime::reject_projection(
+            "band inverse moments",
+            (u128::from(work).div_ceil(8) + 64) * 96,
+            u128::from(bytes),
+        ) {
             bail!("band inverse-moment workspace budget exceeded");
         }
         let mut sums = std::array::from_fn::<_, 3, _>(|_| I::from_i64(0, work));

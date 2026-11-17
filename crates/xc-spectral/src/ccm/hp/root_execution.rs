@@ -47,20 +47,18 @@ pub(super) fn ordered_map<T: Send>(
         loop {
             match resources.try_reserve_working(bytes.saturating_mul(lanes as u64)) {
                 Ok(reservation) => break Some(reservation),
-                Err(error) if lanes == 1 => {
+                Err(_) if lanes == 1 => {
                     // Optional decoded/source retention must not turn a
                     // one-root workspace that fits into a numerical refusal.
                     // Active shared handles keep their reservations after clear.
                     if let Some(memo) = xc_cache::ValidatedValueMemo::current() {
                         memo.clear();
-                        match resources.try_reserve_working(bytes) {
-                            Ok(reservation) => break Some(reservation),
-                            Err(error) => {
-                                return Err(CacheError::InvalidTransition(error.to_string()));
-                            }
-                        }
                     }
-                    return Err(CacheError::InvalidTransition(error.to_string()));
+                    break Some(
+                        resources
+                            .try_reserve_estimated_working(bytes)
+                            .map_err(|error| CacheError::InvalidTransition(error.to_string()))?,
+                    );
                 }
                 Err(_) => lanes -= 1,
             }
