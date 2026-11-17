@@ -12,6 +12,20 @@ pub(crate) mod retained;
 
 const COMPACT_SCHEMA: u32 = 1;
 pub const COMPACT_SEMANTICS: &str = "ccm-analytic-sector-gap-reassembly-counts-v1";
+pub(crate) const ROOT_BUDGET_SEMANTICS: &str = "ccm-analytic-local-root-budget-compact-v2";
+
+pub(crate) fn root_budget_request_digest(
+    state: &ContentDigest,
+    proof: &ContentDigest,
+    windows: &impl Serialize,
+) -> Result<ContentDigest> {
+    Ok(xc_cache::canonical_digest(&(
+        ROOT_BUDGET_SEMANTICS,
+        state,
+        proof,
+        windows,
+    ))?)
+}
 
 /// Producer provenance. Matrix reconstruction hashes, rather than this caller
 /// supplied provenance, bind the mathematical source checked by the verifier.
@@ -169,6 +183,18 @@ pub struct CompactCcmSectorGapCertificate {
 }
 
 impl CompactCcmSectorGapCertificate {
+    /// Canonical identity for consumers of the proof. Include every assertion,
+    /// reconstruction setting and guide, even fields added in a later schema.
+    /// The raw payload digest also covers the recorded producer metadata.
+    pub fn proof_digest(&self) -> Result<ContentDigest> {
+        let proof = xc_core::finite_json::to_value_omitting(
+            self,
+            &["source_identity", "producer_toolkit_version"],
+            "compact sector-gap proof",
+        )?;
+        Ok(xc_cache::canonical_digest(&proof)?)
+    }
+
     /// Lossless projection of mathematical assertions, not legacy payload bytes.
     /// This checks the legacy structure/outcomes but does not replay its proof.
     /// Public compact verification always reconstructs and proves afresh.
@@ -343,7 +369,7 @@ pub fn reconstruct_verified_compact_sector_gap(
     // a run's owner, when present, remains authoritative.
     let resources = super::runtime_resources()?;
     let _scope = resources.enter();
-    let _workspace = super::reserve_certificate_workspace(
+    let workspace_bytes = super::compact_replay_workspace_bytes(
         certificate.n_modes,
         certificate
             .precision_bits
@@ -353,29 +379,32 @@ pub fn reconstruct_verified_compact_sector_gap(
         certificate.integer_cutoff_c,
         certificate.geometric_terms,
     )?;
+    let workspace = crate::ccm::capture_runtime::reserve_working(u128::from(workspace_bytes))?
+        .context("compact replay requires an active resource ledger")?;
     let dimension = checked_full_dimension(certificate.n_modes)?;
-    let assembled =
-        super::super::cutoff_free::assemble(&super::super::cutoff_free::CutoffFreeConfig {
-            integer_cutoff_c: certificate.integer_cutoff_c,
-            modes: certificate.n_modes,
-            precision_bits: certificate.precision_bits,
-            geometric_terms: certificate.geometric_terms,
-        })?;
-    if assembled.scalar_backend != certificate.scalar_backend
-        || assembled.component_evidence_digest()? != certificate.component_evidence_digest
-        || ContentDigest::sha256_json(&(dimension, interval_records(&assembled.tau)))?
-            != certificate.raw_matrix_content_digest
-    {
-        bail!("compact raw analytic assembly, backend or component hash mismatch");
-    }
+    let tau = {
+        let assembled =
+            super::super::cutoff_free::assemble(&super::super::cutoff_free::CutoffFreeConfig {
+                integer_cutoff_c: certificate.integer_cutoff_c,
+                modes: certificate.n_modes,
+                precision_bits: certificate.precision_bits,
+                geometric_terms: certificate.geometric_terms,
+            })?;
+        if assembled.scalar_backend != certificate.scalar_backend
+            || assembled.component_evidence_digest()? != certificate.component_evidence_digest
+            || ContentDigest::sha256_json(&(
+                dimension,
+                xc_certify::exact::IntervalRecords(&assembled.tau),
+            ))? != certificate.raw_matrix_content_digest
+        {
+            bail!("compact raw analytic assembly, backend or component hash mismatch");
+        }
+        assembled.tau
+    };
     let inertia = if certificate.full_inertia_semantics == INERTIA_SEMANTICS {
-        interval_symmetric_ldlt_inertia_mpfr_stable(
-            &assembled.tau,
-            dimension,
-            certificate.precision_bits,
-        )?
+        interval_symmetric_ldlt_inertia_mpfr_stable(&tau, dimension, certificate.precision_bits)?
     } else {
-        interval_symmetric_ldlt_inertia_mpfr(&assembled.tau, dimension, certificate.precision_bits)?
+        interval_symmetric_ldlt_inertia_mpfr(&tau, dimension, certificate.precision_bits)?
     };
     match inertia {
         IntervalInertiaResult::Conclusive {
@@ -386,26 +415,27 @@ pub fn reconstruct_verified_compact_sector_gap(
             bail!("compact full inertia unresolved: {reason}")
         }
     }
-    let canonical = canonicalize_full_tau(&assembled.tau, dimension)?;
-    drop(assembled);
-    let records = interval_records(&canonical);
-    if records_digest(&records)? != certificate.cutoff_free_tau_content_digest {
+    let canonical = canonicalize_full_tau(tau, dimension)?;
+    if ContentDigest::sha256_json(&xc_certify::exact::IntervalRecords(&canonical))?
+        != certificate.cutoff_free_tau_content_digest
+    {
         bail!("compact canonical Tau hash mismatch");
     }
     let (even, odd) =
         project_parity_sectors(&canonical, certificate.n_modes, certificate.precision_bits)?;
-    drop(canonical);
     certificate.even_ground.replay(&even)?;
     certificate.even_first_excited.replay(&even)?;
     drop(even);
     certificate.odd_ground.replay(&odd)?;
     drop(odd);
-    // Transfer to an exact resident allowance before the scratch reservation
-    // leaves scope. If transition headroom is unavailable, fail closed rather
-    // than returning an uncharged live matrix. Only the resident charge follows
-    // the handle; the dense proof workspace is released on return.
+    use rayon::prelude::*;
+    let records: Vec<_> = canonical
+        .into_par_iter()
+        .map(|v| interval_record(&v))
+        .collect();
+    // Only the records remain. Transfer their exact charge in the same ledger.
     let bytes = resident_bytes(certificate, &records, records.capacity())?;
-    let retention = resources.try_reserve_retained(bytes)?;
+    let retention = workspace.into_retained(bytes)?;
     Ok(VerifiedCompactSectorGap {
         certificate: certificate.clone(),
         canonical_tau: records,
@@ -463,6 +493,52 @@ pub fn verify_compact_ccm_sector_gap_certificate(
         Err(error) => invalid_report(error.to_string()),
     }
 }
+
+#[cfg(feature = "arb")]
+fn publication_key(proof: &CompactCcmSectorGapCertificate) -> SemanticKeyEnvelope {
+    let config = crate::ccm::cutoff_free::CutoffFreeConfig {
+        integer_cutoff_c: proof.integer_cutoff_c,
+        modes: proof.n_modes,
+        precision_bits: proof.precision_bits,
+        geometric_terms: proof.geometric_terms,
+    };
+    cache::semantic_key(
+        &config,
+        &proof.scalar_backend,
+        [
+            &proof.guide_even_spectrum_content_digest,
+            &proof.guide_odd_spectrum_content_digest,
+            &proof.guide_sector_gap_content_digest,
+        ],
+        CcmSectorGapCertificationOptions {
+            relative_enclosure_bits: proof.relative_enclosure_bits,
+            maximum_bracket_expansions: proof.maximum_bracket_expansions,
+        },
+    )
+}
+
+/// Reconstruct each distinct serialized producer before returning its proof identity.
+#[cfg(feature = "arb")]
+fn publication_proof(
+    key: &SemanticKeyEnvelope,
+    bytes: &[u8],
+) -> Result<ContentDigest, xc_cache::CacheError> {
+    fn verify(key: &SemanticKeyEnvelope, bytes: &[u8]) -> Result<ContentDigest> {
+        let proof: CompactCcmSectorGapCertificate = serde_json::from_slice(bytes)?;
+        anyhow::ensure!(
+            *key == publication_key(&proof),
+            "compact certificate does not bind the publication request"
+        );
+        reconstruct_verified_compact_sector_gap(&proof)?;
+        proof.proof_digest()
+    }
+    verify(key, bytes).map_err(|e| {
+        xc_cache::CacheError::InvalidManifest(format!("compact publication proof: {e}"))
+    })
+}
+
+#[cfg(feature = "arb")]
+inventory::submit! { xc_cache::CompactPublicationVerifier(publication_proof) }
 
 #[cfg(all(test, feature = "arb"))]
 #[path = "compact_tests.rs"]

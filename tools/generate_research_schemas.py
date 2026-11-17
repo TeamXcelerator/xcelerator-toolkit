@@ -250,7 +250,7 @@ def revision_contract(schema,kind):
   'observable_budget':(14,dict(observation_arithmetic={'const':'original_points_directed_l2_transport_v1'},observation_output={'const':'allowance_upper_margin_lower_with_expression_enclosures_v1'})),
   'configuration_comparison':(14,dict(comparison_arithmetic={'const':'original_points_scaled_overlap_shifted_residual_v1'},comparison_output={'const':'midpoints_with_outward_decimal_enclosures_v1'},maximum_comparison_guard_bits={'const':4096})),
   'energy_allowance':(12,dict(allowance_arithmetic={'const':'declared_points_separate_binary_scales_intervals_v1'},maximum_allowance_guard_bits={'const':4096},allowance_output={'const':'midpoints_with_outward_decimal_enclosures_v1'})),
-  'directional_response':(11,dict(directional_arithmetic={'enum':['stored_points_homogeneous_projected_resolvent_intervals_v1','stored_points_projected_resolvent_displacement_checked_v2']},maximum_directional_guard_bits={'const':4096},directional_output={'const':'midpoints_with_outward_decimal_enclosures_v1'},root_point_precision={'const':'declared_payload_precision_v1'})),
+  'directional_response':(11,dict(directional_arithmetic={'enum':['stored_points_homogeneous_projected_resolvent_intervals_v1','stored_points_projected_resolvent_displacement_checked_v2']},maximum_directional_guard_bits={'enum':[1 << power for power in range(12,21)]},directional_output={'const':'midpoints_with_outward_decimal_enclosures_v1'},root_point_precision={'const':'declared_payload_precision_v1'})),
   'arithmetic_energy':(10,dict(energy_arithmetic=enum('stored_points_scaled_quadratic_intervals_v1','stored_points_scaled_quadratic_intervals_deficit_kind_v2'),maximum_energy_guard_bits={'const':4096},energy_output={'const':'midpoints_with_outward_decimal_enclosures_v1'})),
   'signed_transform':(9,dict(signed_channel_arithmetic={'const':'exact_center_declared_points_single_round_channels_v2'})),
   'tail_operator':(2,dict(l2_normalization_arithmetic={'const':'power_two_scaled_max_precision_l2_v2'})),
@@ -453,8 +453,8 @@ def filename(kind, version=1):return kind.replace('_','-')+'-v'+str(version)+'.s
 
 
 def numerical_schema(kind, legacy):
- # Value revision 1 retains the numerical contracts of the final legacy
- # revision. Specialize its metadata-conditioned data constraints explicitly;
+ # Retain the numerical data constraints of the final legacy revision.
+ # Specialize its metadata-conditioned data constraints explicitly;
  # legacy schemas themselves are emitted without modification.
  from jsonschema import Draft202012Validator
  request={}
@@ -494,10 +494,12 @@ def numerical_schema(kind, legacy):
   return result or True
  data=copy.deepcopy(legacy['properties']['data'])
  if kind=='ccm_configuration_comparison':data['properties']['outcome']['enum'].append('awaiting_cohort')
+ # The transform enclosure producer writes value revision 2 in a v2 envelope.
+ value_revision=2 if kind=='ccm_transform_enclosure' else 1
  result={'$schema':'https://json-schema.org/draft/2020-12/schema',
          'title':kind+' retained observation v2',
          'description':'Retained observation payload; exact requests and ancestry are authenticated by the manifest. Shape validation is not numerical proof. Separate same-kind finite/cohort/preparation APIs retain their own data validators.',
-         **obj(dict(schema_version={'const':2},semantics={'const':kind+'/value-v1'},
+         **obj(dict(schema_version={'const':2},semantics={'const':f'{kind}/value-v{value_revision}'},
                     kind={'const':kind},scope=copy.deepcopy(legacy['properties']['scope']),data=data))}
  result['properties']['expected_rows']=I
  constraints=[project(clause) for clause in legacy.get('allOf',[])]

@@ -16,7 +16,7 @@
       "const": 2
     },
     "semantics": {
-      "const": "ccm_transform_enclosure/value-v1"
+      "const": "ccm_transform_enclosure/value-v2"
     },
     "kind": {
       "const": "ccm_transform_enclosure"

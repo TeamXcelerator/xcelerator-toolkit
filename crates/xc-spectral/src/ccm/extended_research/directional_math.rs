@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use xc_numerics::mpfr_interval::MpfrInterval as I;
 
 pub(super) struct Measurement {
+    _workspace: Vec<xc_core::MemoryReservation>,
     pub values: BTreeMap<String, I>,
     pub precision: u32,
     pub root_rule_met: bool,
@@ -26,6 +27,29 @@ pub(super) enum Outcome {
     Measured(Measurement),
     Carrier,
     GuardExhausted,
+}
+
+/// High-cancellation rows can lose about one source precision in the projected
+/// residual and again in a response. Bound retries in the supported precision range.
+pub(super) fn guards(requested: u32) -> impl DoubleEndedIterator<Item = u32> {
+    let maximum = (2 * requested + 64)
+        .next_power_of_two()
+        .clamp(4096, 1 << 20);
+    (6..=maximum.ilog2()).map(|power| 1 << power)
+}
+
+fn resolved_width(value: &I, requested: u32) -> Result<bool> {
+    value.validate()?;
+    let natural = if value.contains_zero() {
+        Float::with_val(value.lower().prec(), 1)
+    } else {
+        value
+            .lower()
+            .clone()
+            .abs()
+            .max(&value.upper().clone().abs())
+    };
+    narrow(std::slice::from_ref(value), &natural, requested)
 }
 
 #[allow(clippy::too_many_arguments)] // Distinguish original points from work precision.
@@ -66,6 +90,13 @@ fn calculate(
         }
         u.push(a.div(&denominator)?);
     }
+    let sum = u.iter().fold(I::from_i64(0, p), |a, b| a.add(b));
+    let root = sum.mul(&sign).div(&sqrtq)?;
+    // This is a required output. Skip the dense Tau action at a rung that
+    // already fails the same width check applied to every output below.
+    if !resolved_width(&root, requested)? {
+        return Ok(None);
+    }
     let h = dot(&x, &u, p);
     let z = u
         .iter()
@@ -88,11 +119,9 @@ fn calculate(
     }
     let k = scale(&dot(&z, &az, p).div(&q3)?, e)?;
     let direction2 = norm2(&z, p).div(&q3)?;
-    let sum = u.iter().fold(I::from_i64(0, p), |a, b| a.add(b));
     let absolute = u.iter().try_fold(I::from_i64(0, p), |a, b| {
         Ok::<_, anyhow::Error>(a.add(&abs(b)?))
     })?;
-    let root = sum.mul(&sign).div(&sqrtq)?;
     let root_scale = absolute.div(&sqrtq)?;
     let tolerance = scale(
         &root_scale.add(&I::from_i64(1, p)),
@@ -172,21 +201,12 @@ fn calculate(
         values.insert(format!("forcing_{label}"), forcing);
     }
     for value in values.values() {
-        value.validate()?;
-        let natural = if value.contains_zero() {
-            Float::with_val(p, 1)
-        } else {
-            value
-                .lower()
-                .clone()
-                .abs()
-                .max(&value.upper().clone().abs())
-        };
-        if !narrow(std::slice::from_ref(value), &natural, requested)? {
+        if !resolved_width(value, requested)? {
             return Ok(None);
         }
     }
     Ok(Some(Measurement {
+        _workspace: Vec::new(),
         values,
         precision: p,
         root_rule_met,
@@ -196,74 +216,175 @@ fn calculate(
     }))
 }
 
+/// Parsed operators and matrix scale are shared read-only by every root.
+pub(super) struct Sources {
+    eigen: Float,
+    operators: Vec<(String, Operator)>,
+    compact: Vec<(String, Vec<Float>)>,
+    exponent: i64,
+}
+
+impl Sources {
+    pub(super) fn new(
+        s: &RetainedState,
+        m: &RetainedMatrix<'_>,
+        input: Option<&ExternalResearchInputs>,
+    ) -> Result<Self> {
+        let eigen = scalar(&s.eigenvalue, s.precision)?;
+        let mut operators = Vec::new();
+        let mut compact = Vec::new();
+        if let Some(i) = input {
+            for op in &i.perturbations {
+                operators.push((op.label.clone(), Operator::parse(op, i.precision_bits)?));
+            }
+            if let Some(run) = &i.run_once {
+                for a in &run.derivative_actions {
+                    if operators.iter().any(|(label, _)| label == &a.label)
+                        || compact.iter().any(|(label, _)| label == &a.label)
+                    {
+                        bail!("duplicate derivative action label");
+                    }
+                    compact.push((a.label.clone(), coeffs(&a.action, i.precision_bits)?));
+                }
+            }
+        }
+        let e = m
+            .entries
+            .iter()
+            .chain(std::iter::once(&eigen))
+            .filter_map(Float::get_exp)
+            .map(i64::from)
+            .chain(operators.iter().map(|(_, op)| op.exponent()))
+            .chain(
+                compact
+                    .iter()
+                    .flat_map(|(_, a)| a)
+                    .filter_map(Float::get_exp)
+                    .map(i64::from),
+            )
+            .max()
+            .unwrap_or(0);
+        Ok(Self {
+            eigen,
+            operators,
+            compact,
+            exponent: e,
+        })
+    }
+}
+
 pub(super) fn measure(
     s: &RetainedState,
     m: &RetainedMatrix<'_>,
-    input: Option<&ExternalResearchInputs>,
+    sources: &Sources,
+    resources: &[xc_core::RunResources],
     root: &str,
     root_precision: u32,
     requested: u32,
 ) -> Result<Outcome> {
-    if requested
-        < s.precision
-            .max(m.precision)
-            .max(root_precision)
-            .max(input.map_or(64, |i| i.precision_bits))
-    {
+    if requested < s.precision.max(m.precision).max(root_precision) {
         bail!("directional source precision reduction");
     }
     let t = scalar(root, root_precision)?;
     if t.is_zero() {
         return Ok(Outcome::Carrier);
     }
-    let eigen = scalar(&s.eigenvalue, s.precision)?;
-    let mut operators = Vec::new();
-    let mut compact = Vec::new();
-    if let Some(i) = input {
-        for op in &i.perturbations {
-            operators.push((op.label.clone(), Operator::parse(op, i.precision_bits)?));
-        }
-        if let Some(run) = &i.run_once {
-            for a in &run.derivative_actions {
-                if operators.iter().any(|(label, _)| label == &a.label)
-                    || compact.iter().any(|(label, _)| label == &a.label)
-                {
-                    bail!("duplicate derivative action label");
-                }
-                compact.push((a.label.clone(), coeffs(&a.action, i.precision_bits)?));
-            }
-        }
-    }
-    let e = m
-        .entries
-        .iter()
-        .chain(std::iter::once(&eigen))
-        .filter_map(Float::get_exp)
-        .map(i64::from)
-        .chain(operators.iter().map(|(_, op)| op.exponent()))
-        .chain(
-            compact
-                .iter()
-                .flat_map(|(_, a)| a)
-                .filter_map(Float::get_exp)
-                .map(i64::from),
-        )
-        .max()
-        .unwrap_or(0);
-    for guard in [64, 128, 256, 512, 1024, 2048, 4096] {
-        if let Some(value) = calculate(
+    for guard in guards(requested) {
+        // Tau is borrowed. calculate streams its entries and keeps row vectors,
+        // interval endpoints and per-channel enclosure fields at this rung.
+        let cells = 40 * s.coefficients.len() as u128
+            + 48 * (sources.operators.len() + sources.compact.len()) as u128
+            + 256;
+        let bytes = cells * (u128::from(requested + guard).div_ceil(8) + 128);
+        let row_workspace = reserve(resources, bytes)?;
+        if let Some(mut value) = calculate(
             s,
             m,
             &t,
-            &eigen,
-            &operators,
-            &compact,
-            e,
+            &sources.eigen,
+            &sources.operators,
+            &sources.compact,
+            sources.exponent,
             requested,
             requested + guard,
         )? {
+            value._workspace = row_workspace;
             return Ok(Outcome::Measured(value));
         }
     }
     Ok(Outcome::GuardExhausted)
+}
+
+pub(super) fn reserve(
+    resources: &[xc_core::RunResources],
+    bytes: u128,
+) -> Result<Vec<xc_core::MemoryReservation>> {
+    let bytes = u64::try_from(bytes)?;
+    // These are nested row workers. Waiting on a reservation held by the
+    // enclosing capture could deadlock its Rayon join.
+    resources
+        .iter()
+        .map(|r| Ok(r.try_reserve_working(bytes)?))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ccm::retained_evidence::{capacity_state, RetainedMatrixEntries};
+
+    #[test]
+    fn directional_retries_cancellation_without_changing_the_stored_point() {
+        let source = capacity_state(5000, &["1", "2", "1"]);
+        let entries = [2, 0, 0, 0, 1, 0, 0, 0, 2].map(|v| Float::with_val(5000, v));
+        let matrix = RetainedMatrix {
+            manifest: source.manifest.clone(),
+            cutoff: source.cutoff.clone(),
+            modes: 1,
+            precision: 5000,
+            entries: RetainedMatrixEntries::borrowed(&entries),
+        };
+        let parsed = Sources::new(&source, &matrix, None).unwrap();
+        let requested = 5064;
+        // For these coefficients the rational root is tau=1/2. Rounding
+        // its t coordinate once gives a nonzero, severely cancelled residual.
+        let pi = Float::with_val(16000, rug::float::Constant::Pi);
+        let t = Float::with_val(
+            5000,
+            pi * Float::with_val(16000, 2).sqrt() / Float::with_val(16000, 10).ln(),
+        );
+        let point = xc_numerics::prefix::lossless_decimal(&t);
+        assert!(calculate(
+            &source,
+            &matrix,
+            &t,
+            &parsed.eigen,
+            &[],
+            &[],
+            parsed.exponent,
+            requested,
+            requested + 4096
+        )
+        .unwrap()
+        .is_none());
+        let Outcome::Measured(row) =
+            measure(&source, &matrix, &parsed, &[], &point, 5000, requested).unwrap()
+        else {
+            panic!("extended guard failed")
+        };
+        assert_eq!(row.precision, requested + 8192);
+        assert!(row.root_rule_met && row.denominator_resolved);
+        assert!(!row.values["rational_root_condition"].contains_zero());
+        assert!(row.values["t"].lower() == &t && row.values["t"].upper() == &t);
+        let tiny = xc_core::RunResources::new(1).unwrap();
+        assert!(
+            measure(&source, &matrix, &parsed, &[tiny], &point, 5000, requested)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("memory budget")
+        );
+        assert_eq!(guards(192).next_back(), Some(4096));
+        assert_eq!(guards(1_000_000).next_back(), Some(1 << 20));
+    }
 }
