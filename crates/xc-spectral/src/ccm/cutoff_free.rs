@@ -12,8 +12,8 @@ use anyhow::{bail, Context, Result};
 use rug::{Float, Rational};
 use xc_cache::ContentDigest;
 use xc_certify::exact::{
-    build_portable_interval_inertia_certificate_mpfr_stable, interval_record,
-    interval_symmetric_ldlt_inertia_mpfr_stable, IntervalInertiaResult,
+    build_portable_interval_inertia_certificate_mpfr_stable,
+    interval_symmetric_ldlt_inertia_mpfr_stable, IntervalInertiaResult, IntervalRecords,
 };
 use xc_certify::{ExactRationalIntervalRecord, PortableIntervalInertiaCertificate};
 use xc_numerics::interval::RationalInterval;
@@ -145,11 +145,7 @@ impl CutoffFreeMatrix {
     /// within this process; generic portable inertia replay alone checks only
     /// the matrix endpoints, not the special-function assembly theorem.
     pub fn validate_assembly(&self) -> Result<()> {
-        self.validate_structure()?;
-        if self.current_assembly_binding()? != self.assembly_binding {
-            bail!("cutoff-free CCM assembly was modified after construction");
-        }
-        Ok(())
+        self.component_evidence_digest().map(|_| ())
     }
 
     fn validate_structure(&self) -> Result<()> {
@@ -185,11 +181,11 @@ impl CutoffFreeMatrix {
         Ok(())
     }
 
-    fn current_assembly_binding(&self) -> Result<ContentDigest> {
+    fn current_assembly_binding(&self, components: &ContentDigest) -> Result<ContentDigest> {
         let evidence = (
             "ccm-cutoff-free-in-memory-assembly-binding-v1",
-            self.component_digest_unchecked()?,
-            interval_records(&self.tau),
+            components,
+            IntervalRecords(&self.tau),
         );
         json_digest(&evidence)
     }
@@ -205,7 +201,7 @@ impl CutoffFreeMatrix {
         let binding = AssemblyRecordBinding {
             scalar_backend: self.scalar_backend.clone(),
             component_evidence_digest,
-            tau_records_digest: records_digest(&interval_records(&self.tau))?,
+            tau_records_digest: json_digest(&IntervalRecords(&self.tau))?,
         };
         let mut retained = VALIDATED_ASSEMBLIES
             .lock()
@@ -222,8 +218,12 @@ impl CutoffFreeMatrix {
     /// assemble this matrix.  Derived certificates can bind the same
     /// component evidence without first running a full inertia proof.
     pub fn component_evidence_digest(&self) -> Result<ContentDigest> {
-        self.validate_assembly()?;
-        self.component_digest_unchecked()
+        self.validate_structure()?;
+        let components = self.component_digest_unchecked()?;
+        if self.current_assembly_binding(&components)? != self.assembly_binding {
+            bail!("cutoff-free CCM assembly was modified after construction");
+        }
+        Ok(components)
     }
 
     fn component_digest_unchecked(&self) -> Result<ContentDigest> {
@@ -234,21 +234,40 @@ impl CutoffFreeMatrix {
             self.config.precision_bits,
             self.config.geometric_terms,
             &self.scalar_backend,
-            interval_records(&self.w02),
-            interval_records(&self.wr),
-            interval_records(&self.wp),
+            IntervalRecords(&self.w02),
+            IntervalRecords(&self.wr),
+            IntervalRecords(&self.wp),
         );
         json_digest(&component_evidence).context("serialize cutoff-free component evidence")
     }
 
     pub fn portable_inertia_certificate(&self) -> Result<PortableIntervalInertiaCertificate> {
-        self.validate_assembly()?;
+        let components = self.component_evidence_digest()?;
+        Self::inertia_certificate(&self.config, &self.scalar_backend, &self.tau, components)
+    }
+
+    /// Once the exact assembly is bound, only Tau is needed for inertia.
+    pub(crate) fn into_bound_inertia_certificate(
+        self,
+    ) -> Result<PortableIntervalInertiaCertificate> {
+        let components = self.component_evidence_digest()?;
+        self.retain_binding(components.clone())?;
+        drop((self.w02, self.wr, self.wp));
+        Self::inertia_certificate(&self.config, &self.scalar_backend, &self.tau, components)
+    }
+
+    fn inertia_certificate(
+        config: &CutoffFreeConfig,
+        backend: &str,
+        tau: &[RationalInterval],
+        components: ContentDigest,
+    ) -> Result<PortableIntervalInertiaCertificate> {
         build_portable_interval_inertia_certificate_mpfr_stable(
-            &self.tau,
-            self.dimension(),
-            self.config.precision_bits,
-            self.scalar_backend.clone(),
-            self.component_digest_unchecked()?,
+            tau,
+            config.dimension(),
+            config.precision_bits,
+            backend,
+            components,
             std::collections::BTreeMap::from([
                 ("inertia_semantics".to_owned(), INERTIA_SEMANTICS.to_owned()),
                 (
@@ -257,18 +276,18 @@ impl CutoffFreeMatrix {
                 ),
                 (
                     "integer_cutoff_c".to_owned(),
-                    self.config.integer_cutoff_c.to_string(),
+                    config.integer_cutoff_c.to_string(),
                 ),
-                ("modes".to_owned(), self.config.modes.to_string()),
+                ("modes".to_owned(), config.modes.to_string()),
                 (
                     "geometric_terms".to_owned(),
-                    self.config.geometric_terms.to_string(),
+                    config.geometric_terms.to_string(),
                 ),
             ]),
             vec![
                 format!(
                     "cutoff-free CCM c={}, N={}, geometric_terms={}",
-                    self.config.integer_cutoff_c, self.config.modes, self.config.geometric_terms
+                    config.integer_cutoff_c, config.modes, config.geometric_terms
                 ),
                 "exact rational endpoints retain complete W02-WR-Wp assembly uncertainty"
                     .to_owned(),
@@ -276,12 +295,6 @@ impl CutoffFreeMatrix {
         )
         .map_err(anyhow::Error::from)
     }
-}
-
-/// Exact records of `values` in order; each record is converted on a worker.
-pub(crate) fn interval_records(values: &[RationalInterval]) -> Vec<ExactRationalIntervalRecord> {
-    use rayon::prelude::*;
-    values.par_iter().map(interval_record).collect()
 }
 
 /// Digest of the canonical JSON bytes of exact interval records.
@@ -832,8 +845,13 @@ pub fn assemble(config: &CutoffFreeConfig) -> Result<CutoffFreeMatrix> {
         tau,
         assembly_binding: ContentDigest::sha256(b"unsealed"),
     };
+    xc_core::progress_message!(
+        "cutoff-free assembly: validating {} rows and hashing exact component records",
+        matrix.dimension()
+    );
     matrix.validate_structure()?;
-    matrix.assembly_binding = matrix.current_assembly_binding()?;
+    matrix.assembly_binding =
+        matrix.current_assembly_binding(&matrix.component_digest_unchecked()?)?;
     Ok(matrix)
 }
 
@@ -858,6 +876,7 @@ pub fn certify_portable(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xc_certify::exact::interval_record;
 
     type CellLog = Vec<(usize, usize, [(u32, RationalInterval); 4])>;
 
@@ -974,8 +993,8 @@ mod tests {
             {
                 assert_eq!(actual, expected);
                 assert_eq!(
-                    pool.install(|| interval_records(actual)),
-                    serial_records(expected)
+                    pool.install(|| serde_json::to_vec(&IntervalRecords(actual)).unwrap()),
+                    serde_json::to_vec(&serial_records(expected)).unwrap()
                 );
             }
             let component = pool.install(|| matrix.component_evidence_digest()).unwrap();
@@ -991,6 +1010,19 @@ mod tests {
             assert_eq!(matrix.retain_binding(component).unwrap(), fresh);
             assert_eq!(assembly_binding(&config).unwrap(), fresh);
         }
+    }
+
+    #[test]
+    fn consuming_assembly_preserves_the_full_certificate_and_rejects_a_changed_source() {
+        let matrix = assemble(&CutoffFreeConfig::new(5, 2, 256)).unwrap();
+        let expected = matrix.portable_inertia_certificate().unwrap();
+        assert_eq!(
+            matrix.clone().into_bound_inertia_certificate().unwrap(),
+            expected
+        );
+        let mut changed = matrix;
+        changed.config.geometric_terms += 1;
+        assert!(changed.into_bound_inertia_certificate().is_err());
     }
 
     #[test]

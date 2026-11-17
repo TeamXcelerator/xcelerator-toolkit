@@ -176,6 +176,13 @@ infinite-limit error, identify zeros as zeta zeros, or assume RH.
 
 ## Resources, progress and recovery
 
+For `finite_root_budget`, the projection that includes a full certificate
+reassembly produces a warning when it exceeds the working budget. The root
+calculation reserves its vector workspace separately. A cold certificate
+replay reserves its own workspace, and a verified compact matrix already
+held by the run can be reused. A refused reservation still blocks the
+diagnostic.
+
 The live extended producers accept these explicit environment policies:
 
 | Variable | Default | Meaning |

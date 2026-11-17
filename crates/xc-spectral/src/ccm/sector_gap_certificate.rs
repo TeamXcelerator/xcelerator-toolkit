@@ -120,6 +120,8 @@ pub mod root_budget {
         pub semantics: String,
         pub request_digest: ContentDigest,
         pub source_digest: ContentDigest,
+        /// Full certificates and compact-v1 reports bind the exact bytes.
+        /// Compact-v2 binds the canonical proof fields across producer builds.
         pub matrix_certificate_digest: ContentDigest,
         pub lambda_squared: String,
         pub n_modes: usize,
@@ -356,7 +358,10 @@ pub mod root_budget {
         let poles: Vec<_> = (0..weights.len())
             .map(|j| spacing.mul(&I::from_i64(j as i64 - s.modes as i64, p)))
             .collect();
-        let matrix_certificate_digest = c.content_digest()?;
+        let matrix_certificate_digest = match c {
+            super::SectorGapCertificateRef::Full(_) => c.content_digest()?,
+            super::SectorGapCertificateRef::Compact(proof) => proof.proof_digest()?,
+        };
         let branch_id = format!("finite-ground:{}:{}", s.cutoff, s.modes);
         let mut rows = Vec::new();
         for window in &request.windows {
@@ -457,16 +462,25 @@ pub mod root_budget {
         let source_digest = s.manifest.content_digest.clone();
         let semantics = match c {
             super::SectorGapCertificateRef::Full(_) => "ccm-analytic-local-root-budget-v1",
+            super::SectorGapCertificateRef::Compact(_) => super::compact::ROOT_BUDGET_SEMANTICS,
+        };
+        let request_digest = match c {
             super::SectorGapCertificateRef::Compact(_) => {
-                "ccm-analytic-local-root-budget-compact-v1"
+                super::compact::root_budget_request_digest(
+                    &source_digest,
+                    &matrix_certificate_digest,
+                    request,
+                )?
+            }
+            super::SectorGapCertificateRef::Full(_) => {
+                ContentDigest::sha256(&serde_json::to_vec(&(
+                    semantics,
+                    &source_digest,
+                    &matrix_certificate_digest,
+                    request,
+                ))?)
             }
         };
-        let request_digest = ContentDigest::sha256(&serde_json::to_vec(&(
-            semantics,
-            &source_digest,
-            &matrix_certificate_digest,
-            request,
-        ))?);
         Ok(Report{semantics:semantics.into(),request_digest,source_digest,matrix_certificate_digest,
             lambda_squared:s.cutoff.clone(),n_modes:s.modes,unit_state_l2_error_upper:exact(eta.upper())?,rows,
             scope:"reassembled_finite_ccm_ground_inherited_parity_premise_ordinals_only_for_complete_degree_census_with_resolved_carriers_no_continuum_claim".into()})
@@ -516,9 +530,23 @@ pub mod root_budget {
             bail!("analytic root budget source, row count or ordinal scope mismatch");
         }
         // A verifier invocation is independent even inside a retained run.
-        let replay = super::compact::retained::freshly(|| {
+        let mut replay = super::compact::retained::freshly(|| {
             analyze_with_certificate_ref(s, c, request, token)
         })?;
+        // Older portable reports can still be independently verified against
+        // their exact producer record. New cache lookups use the v2 proof key.
+        if matches!(c, super::SectorGapCertificateRef::Compact(_))
+            && report.semantics == "ccm-analytic-local-root-budget-compact-v1"
+        {
+            replay.semantics = report.semantics.clone();
+            replay.matrix_certificate_digest = c.content_digest()?;
+            replay.request_digest = ContentDigest::sha256(&serde_json::to_vec(&(
+                &replay.semantics,
+                &replay.source_digest,
+                &replay.matrix_certificate_digest,
+                request,
+            ))?);
+        }
         if replay != *report {
             bail!("analytic root budget replay mismatch");
         }
@@ -711,11 +739,31 @@ fn runtime_resources() -> Result<xc_core::RunResources> {
 /// Admission changes only availability, never arithmetic or proof semantics.
 #[cfg(feature = "arb")]
 fn certificate_workspace_bytes(n: usize, p: u32, cutoff: u64, terms: usize) -> Result<u64> {
+    assembly_workspace_bytes(n, p, cutoff, terms, 48)
+}
+
+#[cfg(feature = "arb")]
+fn compact_replay_workspace_bytes(n: usize, p: u32, cutoff: u64, terms: usize) -> Result<u64> {
+    // Peak dense assembly is four rational intervals (16 integer limb arrays)
+    // per cell. Allow eight further precision-sized scalars for GMP slack and
+    // temporary values. Components are dropped before LDLT, and canonical
+    // decimal records are created only after both projected proofs are dropped.
+    assembly_workspace_bytes(n, p, cutoff, terms, 24)
+}
+
+#[cfg(feature = "arb")]
+fn assembly_workspace_bytes(
+    n: usize,
+    p: u32,
+    cutoff: u64,
+    terms: usize,
+    scalars: u128,
+) -> Result<u64> {
     let d = checked_full_dimension(n)? as u128;
     let scalar = u128::from(p).div_ceil(8) + 64;
     let bytes = d
         .checked_mul(d)
-        .and_then(|v| v.checked_mul(48 * scalar + 1024))
+        .and_then(|v| v.checked_mul(scalars * scalar + 1024))
         .and_then(|v| v.checked_add(u128::from(cutoff) * 64))
         .and_then(|v| v.checked_add((terms as u128) * scalar * 32))
         .and_then(|v| v.checked_add(1 << 20))
@@ -764,13 +812,12 @@ fn records_digest(records: &[ExactRationalIntervalRecord]) -> Result<ContentDige
 /// evaluations may have slightly different widths, so intersection retains
 /// only values compatible with all four mathematically identical entries.
 fn canonicalize_full_tau(
-    matrix: &[RationalInterval],
+    mut canonical: Vec<RationalInterval>,
     dimension: usize,
 ) -> Result<Vec<RationalInterval>> {
-    if dimension == 0 || matrix.len() != dimension.saturating_mul(dimension) {
+    if dimension == 0 || canonical.len() != dimension.saturating_mul(dimension) {
         bail!("CCM sector-gap certificate requires a nonempty square full Tau enclosure");
     }
-    let mut canonical = matrix.to_vec();
     for row in 0..dimension {
         for column in 0..dimension {
             let reflected_row = dimension - 1 - row;
@@ -781,6 +828,9 @@ fn canonicalize_full_tau(
                 reflected_row * dimension + reflected_column,
                 reflected_column * dimension + reflected_row,
             ];
+            if orbit.iter().any(|&index| index < orbit[0]) {
+                continue;
+            }
             let mut common = canonical[orbit[0]].clone();
             for &index in orbit.iter().skip(1) {
                 common = common.intersection(&canonical[index]).ok_or_else(|| {
@@ -905,6 +955,18 @@ fn interval_midpoint_guides(
         .collect())
 }
 
+/// A valid analytic enclosure was too wide to prove the required counts.
+#[derive(Debug)]
+struct AssemblyResolutionLimit(String);
+
+impl std::fmt::Display for AssemblyResolutionLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CCM sector resolution limit: {}", self.0)
+    }
+}
+
+impl std::error::Error for AssemblyResolutionLimit {}
+
 fn guided_selected_certificate(
     matrix: &[RationalInterval],
     dimension: usize,
@@ -945,6 +1007,9 @@ fn guided_selected_certificate(
                     return Ok(*certificate);
                 }
                 SelectedEigenvalueEnclosureResult::Inconclusive { boundary, reason } => {
+                    if !matches!(boundary.as_str(), "lower" | "upper" | "bracket") {
+                        bail!("CCM sector-gap {name} certification failed at {boundary}: {reason}");
+                    }
                     failures.push(format!(
                         "expansion {expansion}, precision {proof_precision}, {boundary}: {reason}"
                     ));
@@ -955,10 +1020,11 @@ fn guided_selected_certificate(
     }
     // Every bracket expansion and proof precision was tried: a resolution
     // limit of this precision, not an error in the certificate's inputs.
-    bail!(
-        "CCM sector resolution limit: sector-gap {name} certification remained inconclusive: {}",
+    Err(AssemblyResolutionLimit(format!(
+        "sector-gap {name} certification remained inconclusive: {}",
         failures.join(" | ")
-    )
+    ))
+    .into())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1022,10 +1088,7 @@ fn build_certificate_from_tau(
         bail!("CCM full-matrix inertia certificate metadata does not match the sector certificate");
     }
     let full_tau = parse_records(&full_matrix_inertia_certificate.matrix_row_major)?;
-    let canonical_tau = canonicalize_full_tau(&full_tau, full_dimension)?;
-    // Full-dimension interval matrices are large at high N; release each as
-    // soon as its successor exists rather than at the end of certification.
-    drop(full_tau);
+    let canonical_tau = canonicalize_full_tau(full_tau, full_dimension)?;
     let cutoff_free_tau = interval_records(&canonical_tau);
     let cutoff_free_tau_content_digest = records_digest(&cutoff_free_tau)?;
     let (even, odd) = project_parity_sectors(&canonical_tau, n_modes, precision_bits)?;
@@ -1238,16 +1301,17 @@ fn certificate_structure(
     // Each full-dimension representation is released as soon as its check is
     // done, so at most two are alive at once (gigabytes each at large N).
     let raw_tau = parse_records(&certificate.full_matrix_inertia_certificate.matrix_row_major)?;
-    let canonical = canonicalize_full_tau(&raw_tau, full_dimension)?;
-    drop(raw_tau);
-    let derived = interval_records(&canonical) == certificate.cutoff_free_tau;
-    drop(canonical);
+    let tau = canonicalize_full_tau(raw_tau, full_dimension)?;
+    // Compare the exact canonical encoding, including rational normalization.
+    // Once equal, the derived matrix is the verified canonical matrix.
+    use rayon::prelude::*;
+    let derived = tau.len() == certificate.cutoff_free_tau.len()
+        && tau
+            .par_iter()
+            .zip(&certificate.cutoff_free_tau)
+            .all(|(value, expected)| interval_record(value) == *expected);
     if !derived {
         bail!("CCM parity-projection Tau records do not derive from the certified raw full matrix");
-    }
-    let tau = parse_records(&certificate.cutoff_free_tau)?;
-    if canonicalize_full_tau(&tau, full_dimension)? != tau {
-        bail!("CCM sector-gap Tau records are not in canonical symmetry-orbit form");
     }
     if certificate.even_ground.requested_index != 0
         || certificate.even_first_excited.requested_index != 1
@@ -1334,6 +1398,9 @@ pub fn verify_portable_ccm_sector_gap_certificate(
     PUBLIC_PROOF_REPLAYS.with(|count| count.set(count.get() + 1));
     let verify = || -> Result<Vec<String>> {
         let tau = certificate_structure(certificate)?;
+        let (even, odd) =
+            project_parity_sectors(&tau, certificate.n_modes, certificate.precision_bits)?;
+        drop(tau);
         let mut checks = Vec::new();
         merge_report(
             verify_portable_interval_inertia_certificate(
@@ -1341,8 +1408,6 @@ pub fn verify_portable_ccm_sector_gap_certificate(
             ),
             &mut checks,
         )?;
-        let (even, odd) =
-            project_parity_sectors(&tau, certificate.n_modes, certificate.precision_bits)?;
         // Discovery guides are provenance only. Selected-eigenvalue and
         // shifted-inertia records below independently replay the proof.
         merge_report(
@@ -1759,38 +1824,22 @@ pub(crate) fn resolve_sector_gap_certificate_via_cache(
                     "cutoff-free CCM sector-gap assembly failed: {error:#}"
                 ))
             })?;
-            let component_evidence_digest =
-                matrix.component_evidence_digest().map_err(|error| {
-                    CacheError::InvalidManifest(format!(
-                        "cutoff-free CCM component evidence failed: {error:#}"
-                    ))
-                })?;
-            matrix
-                .retain_binding(component_evidence_digest.clone())
-                .map_err(|error| {
-                    CacheError::InvalidManifest(format!(
-                        "cutoff-free CCM assembly binding failed: {error:#}"
-                    ))
-                })?;
             let full_matrix_inertia_certificate =
-                matrix.portable_inertia_certificate().map_err(|error| {
+                matrix.into_bound_inertia_certificate().map_err(|error| {
                     CacheError::InvalidManifest(format!(
                         "cutoff-free CCM full-matrix inertia certification failed: {error:#}"
                     ))
                 })?;
-            // The certificate carries the exact matrix records from here on;
-            // release the assembled components before certification.
-            let assembled_geometric_terms = matrix.config.geometric_terms;
-            let assembled_scalar_backend = matrix.scalar_backend.clone();
-            drop(matrix);
             let artifact = build_certificate_from_tau(
                 params.lambda_sq_int().to_string(),
                 params.lambda_sq_int(),
                 params.n_modes,
                 precision_bits,
-                assembled_geometric_terms,
-                assembled_scalar_backend,
-                component_evidence_digest,
+                config.geometric_terms,
+                full_matrix_inertia_certificate.scalar_backend.clone(),
+                full_matrix_inertia_certificate
+                    .assembly_evidence_digest
+                    .clone(),
                 full_matrix_inertia_certificate,
                 even_ground_guide,
                 even_first_excited_guide,
@@ -2058,6 +2107,22 @@ mod tests {
     }
 
     #[test]
+    fn invalid_selected_matrix_is_terminal_for_assembly() {
+        let matrix = [1, 2, 0, 3].map(|v| RationalInterval::point(Rational::from(v)));
+        let error = guided_selected_certificate(
+            &matrix,
+            2,
+            0,
+            &Float::with_val(128, 1),
+            "asymmetric test matrix",
+            CcmSectorGapCertificationOptions::default(),
+        )
+        .unwrap_err();
+        assert!(!error.is::<AssemblyResolutionLimit>());
+        assert!(error.to_string().contains("asymmetric"), "{error}");
+    }
+
+    #[test]
     fn directed_selected_sector_certificate_dense_exact_oracle() {
         // Rational Householder similarity Q D Q^T, Q=I-2vv^T/(v^Tv).
         // Its exact eigenvalues are 1,...,7 despite dense entries.
@@ -2226,21 +2291,19 @@ mod tests {
         let compute = |id: &str,
                        input: &ExternalResearchInputs,
                        run: Option<&PortableCcmSectorGapCertificate>| {
-            serde_json::to_value(
-                extended_compute(
-                    id,
-                    &state,
-                    None,
-                    None,
-                    &options,
-                    Some(input),
-                    run,
-                    None,
-                    false,
-                )
-                .unwrap(),
+            extended_compute(
+                id,
+                &state,
+                None,
+                None,
+                &options,
+                Some(input),
+                run,
+                None,
+                false,
             )
-            .unwrap()
+            .map(|report| serde_json::to_value(report).unwrap())
+            .map_err(|error| error.to_string())
         };
         for id in ["capture_preflight", "transform_enclosure"] {
             for input in [&bare, &contour] {
@@ -2250,6 +2313,13 @@ mod tests {
                     compute(id, &embedded(input, &certificate), None),
                     "{id}"
                 );
+                if id == "transform_enclosure" {
+                    assert!(lent
+                        .as_ref()
+                        .unwrap_err()
+                        .contains("source certificate verification failed"));
+                    assert!(compute(id, input, None).is_ok());
+                }
                 assert_ne!(lent, compute(id, input, None), "{id} uses the certificate");
                 // A certificate embedded in the input takes precedence.
                 let own = embedded(input, &other);

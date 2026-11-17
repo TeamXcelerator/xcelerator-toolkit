@@ -77,6 +77,48 @@ impl MemoryReservation {
     pub fn belongs_to(&self, resources: &RunResources) -> bool {
         Arc::ptr_eq(&self.resources.0, &resources.0)
     }
+
+    /// Transfer a completed workspace to its retained output without an
+    /// uncharged interval or counting that output in both reservations.
+    pub fn into_retained(mut self, bytes: u64) -> Result<Self, ConfigError> {
+        if !self.working {
+            return Err(ConfigError::new(
+                "only a working reservation can be transferred",
+            ));
+        }
+        {
+            let mut state = self
+                .resources
+                .0
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.resources.check_cancelled()?;
+            let other = state.retained + (state.working - self.bytes);
+            if bytes > self.resources.0.maximum_bytes - other {
+                return Err(ConfigError::new(format!("run memory budget exceeded transferring {bytes} retained bytes with {other} bytes already in use")));
+            }
+            self.release_working(&mut state);
+            state.retained += bytes;
+            state.peak = state.peak.max(other + bytes);
+            self.resources.0.released.notify_all();
+        }
+        self.working = false;
+        self.bytes = bytes;
+        Ok(self)
+    }
+
+    fn release_working(&self, state: &mut Usage) {
+        state.working -= self.bytes;
+        let count = state
+            .owners
+            .get_mut(&self.owner)
+            .expect("reservation owner");
+        *count -= 1;
+        if *count == 0 {
+            state.owners.remove(&self.owner);
+        }
+    }
 }
 impl Drop for MemoryReservation {
     fn drop(&mut self) {
@@ -87,15 +129,7 @@ impl Drop for MemoryReservation {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.working {
-            state.working -= self.bytes;
-            let count = state
-                .owners
-                .get_mut(&self.owner)
-                .expect("reservation owner");
-            *count -= 1;
-            if *count == 0 {
-                state.owners.remove(&self.owner);
-            }
+            self.release_working(&mut state);
         } else {
             state.retained -= self.bytes;
         }
@@ -283,6 +317,25 @@ impl RunResources {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn workspace_transfers_charge_atomically_and_releases_it_on_failure() {
+        let run = RunResources::new(100).unwrap();
+        let other = run.try_reserve_retained(20).unwrap();
+        let retained = run.reserve_working(80).unwrap().into_retained(70).unwrap();
+        assert_eq!(
+            (run.usage().retained_bytes, run.usage().working_bytes),
+            (90, 0)
+        );
+        drop(retained);
+        assert!(run.reserve_working(30).unwrap().into_retained(81).is_err());
+        assert_eq!(
+            (run.usage().retained_bytes, run.usage().working_bytes),
+            (20, 0)
+        );
+        let larger = run.reserve_working(30).unwrap().into_retained(80).unwrap();
+        drop((larger, other));
+        assert_eq!(run.usage().retained_bytes, 0);
+    }
     #[test]
     fn independent_task_cannot_turn_foreground_admission_into_a_failure() {
         let base = RunResources::new(100).unwrap();
